@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import yaml
 
-from AMR.model.ipn import IPN
+from AMR.model import IPN
 from AMR.train.learning import select_action, true_reward, episode_loss, training_settings
 
 ROOT = Path(__file__).resolve().parents[1]

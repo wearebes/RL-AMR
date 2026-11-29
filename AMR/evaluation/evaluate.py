@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import yaml
 
-from AMR.model.ipn import IPN
+from AMR.model import IPN
 from AMR.FEM.static_bump import StaticBump
 from AMR.FEM.advection_bump import AdvectionBump
 

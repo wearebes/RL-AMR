@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=128
+#SBATCH --cpus-per-task=1
 #SBATCH --hint=nomultithread
 # Run locally with bash, or submit to Slurm with sbatch; four cases run sequentially.
 set -euo pipefail
 # Experiment settings: edit here before submission.
-# Slurm: edit --cpus-per-task above. Locally, inherit OMP_NUM_THREADS/runtime defaults.
-threads="${SLURM_CPUS_PER_TASK:-${OMP_NUM_THREADS:-}}"
+# Default to 1 thread: small 2D meshes & compact MLPs run faster without OpenMP overhead.
+threads="${SLURM_CPUS_PER_TASK:-${OMP_NUM_THREADS:-1}}"
 conda_env="${CONDA_ENV:-fsi}"
 conda_exe="${CONDA_EXE:-conda}"
 end_time="${1:-20}"
 repo_root="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}"
 output_root="${2:-$repo_root/Smoothing/data/fsi2_20s}"
-case_dir="$repo_root/Smoothing/fsi_turek_FSI2"
+case_dir="$repo_root/Smoothing/case1-FSI2"
 if [[ -n "$threads" && ! "$threads" =~ ^[1-9][0-9]*$ ]]; then
     printf 'Thread count must be a positive integer.\n' >&2
     exit 1

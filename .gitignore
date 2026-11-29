@@ -4,5 +4,10 @@ __pycache__/
 .DS_Store
 /build/
 /mesquite/build-linux/
-/Smoothing/fsi_turek_FSI2/build-mesquite/
+/Smoothing/case1-FSI2/build-mesquite/
+/Smoothing/optimization/build-mesquite/
+/Smoothing/data/*
+!/Smoothing/data/model/
+!/Smoothing/data/smoothing_data/
+/.licenses/
 /docs/
