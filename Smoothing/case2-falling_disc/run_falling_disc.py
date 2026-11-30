@@ -39,6 +39,7 @@ if __name__ == "__main__":
     parser.add_argument("--method", choices=["o", "prcg", "smart_laplacian", "vasonet"], default="o")
     parser.add_argument("--mesh-motion", choices=["structural_similarity", "laplacian"], default="structural_similarity")
     parser.add_argument("--h-max", type=float, help="Override preset h_max")
+    parser.add_argument("--gamma-max", type=float, help="Override remesh_triggers.radius_ratio_max")
     parser.add_argument("--dt", type=float, help="Override preset time_step")
     parser.add_argument("--end-time", type=float, help="Override preset end_time")
     parser.add_argument("--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "1")), help="OpenMP threads per process (default: 1)")
@@ -74,6 +75,8 @@ if __name__ == "__main__":
     remesh_parameters["size_field"].update(mp)
     if args.h_max is not None:
         remesh_parameters["size_field"]["h_max"] = args.h_max
+    if args.gamma_max is not None:
+        remesh_parameters["remesh_triggers"]["radius_ratio_max"] = args.gamma_max
     parameters["problem_data"]["time_step"] = args.dt if args.dt is not None else preset_dt
 
     # Apply smoothing & remesh flags (default: size + quality dual trigger)
@@ -85,6 +88,8 @@ if __name__ == "__main__":
         smoothing_settings["max_selected_vertices"] = args.max_selected_vertices
     if args.outer_iteration_limit is not None:
         smoothing_settings["outer_iteration_limit"] = args.outer_iteration_limit
+    elif args.method == "vasonet":
+        smoothing_settings["outer_iteration_limit"] = 10
     if args.quality_only:
         remesh_parameters["quality_only"] = True
 

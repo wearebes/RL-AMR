@@ -1,7 +1,7 @@
 {
     "enable_smoothing": false,
     "quality_threshold": 0.6,
-    "max_selected_vertices": 100,
+    "max_selected_vertices": 10000000,
     "inner_iteration_limit": 10,
     "outer_iteration_limit": 1,
     "regularization_delta": 1e-10,

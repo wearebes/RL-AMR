@@ -110,7 +110,8 @@ class FallingDiscAnalysis:
             writer = csv.DictWriter(csv_file, fieldnames=[
                 "record_type", "step", "time", "remesh_event", "nodes", "triangles",
                 "max_gamma", "max_size_ratio", "remesh_seconds", "smoothing_calls",
-                "smoothing_moved", "optimizer_seconds", "smoothing_seconds", "total_seconds",
+                "smoothing_selected", "smoothing_evals", "smoothing_moved",
+                "optimizer_seconds", "smoothing_seconds", "total_seconds",
             ])
             writer.writeheader()
 
@@ -140,6 +141,8 @@ class FallingDiscAnalysis:
                     nodes=stats["nodes"], triangles=stats["triangles"],
                     max_gamma=max_gamma, max_size_ratio=max_size_ratio,
                     remesh_seconds=sec, smoothing_calls=self.ops.smooth_calls,
+                    smoothing_selected=self.ops.smooth_selected,
+                    smoothing_evals=self.ops.smooth_evals,
                     smoothing_moved=self.ops.smooth_moved,
                     optimizer_seconds=self.ops.optimizer_seconds,
                     smoothing_seconds=self.ops.smooth_seconds,
@@ -229,6 +232,8 @@ class FallingDiscAnalysis:
                     max_gamma="", max_size_ratio="",
                     remesh_seconds=remesh_total_sec,
                     smoothing_calls=self.ops.smooth_calls,
+                    smoothing_selected=self.ops.smooth_selected,
+                    smoothing_evals=self.ops.smooth_evals,
                     smoothing_moved=self.ops.smooth_moved,
                     optimizer_seconds=self.ops.optimizer_seconds,
                     smoothing_seconds=self.ops.smooth_seconds,

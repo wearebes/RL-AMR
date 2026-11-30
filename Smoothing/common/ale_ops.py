@@ -268,7 +268,7 @@ class MeshOperations:
 
         self.smooth_cfg = dict(smoothing_cfg) if smoothing_cfg else {"enable_smoothing": False}
         self.native = self.optimizer = None
-        self.smooth_calls = self.smooth_moved = self.smooth_rejected = 0
+        self.smooth_calls = self.smooth_selected = self.smooth_evals = self.smooth_moved = self.smooth_rejected = 0
         self.optimizer_seconds = 0.0
         self.smooth_seconds = 0.0
         self._coords = None
@@ -324,6 +324,8 @@ class MeshOperations:
             np.add(self.reference, disp, out=self._coords)
             res, _ = self.optimizer.smooth(self._coords, self.triangles, self.fixed, self.smooth_cfg)
             self.smooth_calls += int(res.called)
+            self.smooth_selected += int(res.selected)
+            self.smooth_evals += int(res.selected) * int(self.smooth_cfg.get("outer_iteration_limit", 1))
             self.smooth_moved += int(res.moved)
             self.optimizer_seconds += float(res.seconds)
             if res.status == 1:
