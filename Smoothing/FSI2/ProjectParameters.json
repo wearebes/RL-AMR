@@ -328,90 +328,16 @@
                     ]
                 }
             }
-        ],
-        "gid_output": [
-            {
-                "python_module": "gid_output_process",
-                "kratos_module": "KratosMultiphysics",
-                "process_name": "GiDOutputProcess",
-                "help": "This process writes postprocessing files for GiD",
-                "Parameters": {
-                    "model_part_name": "Structure",
-                    "output_name": "fsi_turek_FSI2_structure",
-                    "postprocess_parameters": {
-                        "result_file_configuration": {
-                            "gidpost_flags": {
-                                "GiDPostMode": "GiD_PostBinary",
-                                "WriteDeformedMeshFlag": "WriteDeformed",
-                                "WriteConditionsFlag": "WriteConditions",
-                                "MultiFileFlag": "SingleFile"
-                            },
-                            "file_label": "step",
-                            "output_control_type": "time",
-                            "output_interval": 0.01,
-                            "body_output": true,
-                            "node_output": false,
-                            "skin_output": false,
-                            "plane_output": [],
-                            "nodal_results": [
-                                "DISPLACEMENT",
-                                "REACTION",
-                                "VELOCITY",
-                                "ACCELERATION"
-                            ],
-                            "gauss_point_results": [
-                                "VON_MISES_STRESS"
-                            ]
-                        },
-                        "point_data_configuration": []
-                    }
-                }
-            },
-            {
-                "python_module": "gid_output_process",
-                "kratos_module": "KratosMultiphysics",
-                "process_name": "GiDOutputProcess",
-                "help": "This process writes postprocessing files for GiD",
-                "Parameters": {
-                    "model_part_name": "FluidModelPart.fluid_computational_model_part",
-                    "output_name": "fsi_turek_FSI2_fluid",
-                    "postprocess_parameters": {
-                        "result_file_configuration": {
-                            "gidpost_flags": {
-                                "GiDPostMode": "GiD_PostBinary",
-                                "WriteDeformedMeshFlag": "WriteDeformed",
-                                "WriteConditionsFlag": "WriteConditions",
-                                "MultiFileFlag": "SingleFile"
-                            },
-                            "file_label": "time",
-                            "output_control_type": "time",
-                            "output_interval": 0.01,
-                            "body_output": true,
-                            "node_output": false,
-                            "skin_output": false,
-                            "plane_output": [],
-                            "nodal_results": [
-                                "VELOCITY",
-                                "PRESSURE",
-                                "MESH_DISPLACEMENT",
-                                "REACTION"
-                            ],
-                            "gauss_point_results": []
-                        },
-                        "point_data_configuration": []
-                    }
-                }
-            }
         ]
     },
     "smoothing_settings": {
         "enable_smoothing": false,
         "method": "none",
         "quality_threshold": 0.5,
-        "max_selected_vertices": 100,
+        "max_selected_vertices": null,
         "inner_iteration_limit": 10,
-        "outer_iteration_limit": 1,
-        "regularization_delta": 2.5e-05,
+        "outer_iteration_limit": 10,
+        "regularization_delta": 1e-10,
         "softmin_alpha": 50.0,
         "library_path": "../optimization/build-mesquite/libmesquite_smoothing.so",
         "model_path": "../data/model/MLP_tri.bin"

@@ -221,10 +221,10 @@
     "smoothing_settings": {
         "enable_smoothing": false,
         "method": "none",
-        "quality_threshold": 0.6,
-        "max_selected_vertices": 10000000,
+        "quality_threshold": 0.5,
+        "max_selected_vertices": null,
         "inner_iteration_limit": 10,
-        "outer_iteration_limit": 1,
+        "outer_iteration_limit": 10,
         "regularization_delta": 1e-10,
         "softmin_alpha": 50.0,
         "library_path": "../optimization/build-mesquite/libmesquite_smoothing.so",

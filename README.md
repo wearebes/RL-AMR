@@ -64,35 +64,9 @@ cmake -S Smoothing/optimization -B Smoothing/optimization/build-mesquite \
 cmake --build Smoothing/optimization/build-mesquite -j4
 ```
 
-3. Run any benchmark directly with standard Kratos `MainKratos.py`, or run the full comparison suites (`similarity`, `laplacian`, `laplacian_smart`, `laplacian_prcg`, `laplacian_vasonet`):
+3. Run each benchmark through its standard Kratos `MainKratos.py` entry:
 
 ```bash
-# Single case (inside any case directory: FSI2, falling_disc, or DKT)
-cd Smoothing/FSI2 && python MainKratos.py
-
-# Full Turek-Hron FSI2 suite (20 s each, single-thread default)
-bash Smoothing/FSI2/run_suite.sh
-sbatch Smoothing/FSI2/run_suite.sh
-# Optional: custom environment, thread count, duration, and output directory
-CONDA_ENV=fsi OMP_NUM_THREADS=1 bash Smoothing/FSI2/run_suite.sh 0.05 Smoothing/data/new_smoke
-```
-
-### Falling disc and DKT benchmarks
-
-Both benchmarks read pre-generated static `.mdpa` meshes (`mesh1`, `mesh2`, `mesh3`) and material properties from `FluidMaterials.json` and `StructuralMaterials.json` via standard `ProjectParameters.json` + `MainKratos.py`.
-
-| $\rho_s/\rho_f$ | DKT `SETTINGS` | Falling disc `SETTINGS` |
-| --- | --- | --- |
-| 1.25 | `rho1250` (Setting 2) | `rho1250_nu01` (Case A) |
-| 1.50 | `rho1500` (Setting 1) | `rho1500_nu001` (Case B) |
-
-| `MESHES` | $h_{\min}$ (m) | $h_{\max}$ (m) |
-| --- | ---: | ---: |
-| `mesh1` | 5.208 × 10⁻⁵ | 5.00 × 10⁻⁴ |
-| `mesh2` | 3.906 × 10⁻⁵ | 3.75 × 10⁻⁴ |
-| `mesh3` | 2.604 × 10⁻⁵ | 2.50 × 10⁻⁴ |
-
-```bash
-PYTHON=python bash Smoothing/falling_disc/run_suite.sh
-PYTHON=python bash Smoothing/DKT/run_suite.sh
+cd Smoothing/FSI2
+OMP_NUM_THREADS=4 python MainKratos.py
 ```

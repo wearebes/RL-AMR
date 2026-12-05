@@ -18,14 +18,11 @@
 
 extern "C" {
 struct SmoothingResult {
-    int32_t status;  // 0 skipped, 1 accepted, 2 rejected, 3 invalid args, 4 exception, 5 inverted input mesh
-    int32_t called;
-    int32_t selected;
-    int32_t moved;
+    int64_t calls;
     double seconds;
 };
 
-int vasonet_smoothing_abi() { return 2; }
+int vasonet_smoothing_abi() { return 3; }
 }
 
 namespace {
@@ -161,7 +158,6 @@ struct VASONetContext {
     std::vector<double> h1;
     std::vector<double> h2;
     std::vector<double> h3;
-    std::vector<double> work;
     std::vector<unsigned char> is_candidate;
     std::vector<int64_t> candidates;
 
@@ -209,7 +205,6 @@ struct VASONetContext {
         h1.assign(static_cast<size_t>(w.dec_hidden), 0.0);
         h2.assign(static_cast<size_t>(w.dec_hidden), 0.0);
         h3.assign(static_cast<size_t>(w.dec_hidden), 0.0);
-        work.resize(static_cast<size_t>(3 * nv));
         is_candidate.resize(static_cast<size_t>(nv));
     }
 
@@ -287,7 +282,6 @@ extern "C" int vasonet_smooth(
     error[0] = 0;
 
     auto finish = [&](int status, const std::string& msg = "") {
-        out->status = status;
         if (!msg.empty()) write_error(error, error_size, msg);
         return status;
     };
@@ -300,7 +294,6 @@ extern "C" int vasonet_smooth(
 
     // 1. Fast-path quality scan and candidate marking
     std::fill(ctx->is_candidate.begin(), ctx->is_candidate.end(), 0);
-    double min_q = std::numeric_limits<double>::infinity();
     for (int64_t e = 0; e < ne; ++e) {
         const int64_t a = triangles[3 * e];
         const int64_t b = triangles[3 * e + 1];
@@ -310,23 +303,17 @@ extern "C" int vasonet_smooth(
         if (!std::isfinite(det) || !std::isfinite(q)) {
             return finish(3, "Nonfinite coordinates or quality");
         }
-        if (!(det > 0.0)) {
-            return finish(5, "Input mesh has non-positive Jacobian");
-        }
-        if (q < min_q) min_q = q;
-        if (q < threshold) {
+        if (det <= 0.0 || q < threshold) {
             ctx->is_candidate[static_cast<size_t>(a)] = 1;
             ctx->is_candidate[static_cast<size_t>(b)] = 1;
             ctx->is_candidate[static_cast<size_t>(c)] = 1;
         }
     }
-    if (min_q >= threshold) {
-        return finish(0);
-    }
-
     ctx->candidates.clear();
     for (int64_t v = 0; v < nv && static_cast<int64_t>(ctx->candidates.size()) < max_selected; ++v) {
-        if (ctx->is_candidate[static_cast<size_t>(v)] && fixed[v] == 0) {
+        const size_t valence = ctx->rings[static_cast<size_t>(v)].size();
+        if (ctx->is_candidate[static_cast<size_t>(v)] && fixed[v] == 0 &&
+            valence >= 3 && valence <= static_cast<size_t>(ctx->w.max_valence)) {
             ctx->candidates.push_back(v);
         }
     }
@@ -334,89 +321,49 @@ extern "C" int vasonet_smooth(
         return finish(0);
     }
 
-    out->called = 1;
-    out->selected = static_cast<int32_t>(ctx->candidates.size());
-
-    // 2. Patch-wise VASONet inference with strict local 1-ring acceptance
-    const auto opt_started = std::chrono::steady_clock::now();
-    std::memcpy(ctx->work.data(), coordinates, static_cast<size_t>(3 * nv) * sizeof(double));
-    double* work = ctx->work.data();
-
+    // Apply each finite prediction before visiting the next node.
     for (int32_t outer = 0; outer < outer_limit; ++outer) {
         for (int64_t v : ctx->candidates) {
             const auto& ring = ctx->rings[static_cast<size_t>(v)];
             const int32_t valence = static_cast<int32_t>(ring.size());
-            if (valence < 3 || valence > ctx->w.max_valence) continue;
 
+            const auto started = std::chrono::steady_clock::now();
             double min_x = std::numeric_limits<double>::infinity();
             double min_y = std::numeric_limits<double>::infinity();
             double max_x = -std::numeric_limits<double>::infinity();
             double max_y = -std::numeric_limits<double>::infinity();
             for (int32_t k = 0; k < valence; ++k) {
                 const int64_t nb = ring[static_cast<size_t>(k)];
-                const double x = work[3 * nb];
-                const double y = work[3 * nb + 1];
+                const double x = coordinates[3 * nb];
+                const double y = coordinates[3 * nb + 1];
                 if (x < min_x) min_x = x;
                 if (x > max_x) max_x = x;
                 if (y < min_y) min_y = y;
                 if (y > max_y) max_y = y;
             }
             const double scale = std::max(max_x - min_x, max_y - min_y);
-            if (!(scale > 0.0)) continue;
+            if (!std::isfinite(scale) || !(scale > 0.0))
+                return finish(4, "VASONet cannot normalize a degenerate patch");
 
             std::fill(ctx->padded.begin(), ctx->padded.end(), 0.0);
             const double inv_scale = 1.0 / scale;
             for (int32_t k = 0; k < valence; ++k) {
                 const int64_t nb = ring[static_cast<size_t>(k)];
-                ctx->padded[static_cast<size_t>(2 * k)] = (work[3 * nb] - min_x) * inv_scale;
-                ctx->padded[static_cast<size_t>(2 * k + 1)] = (work[3 * nb + 1] - min_y) * inv_scale;
+                ctx->padded[static_cast<size_t>(2 * k)] = (coordinates[3 * nb] - min_x) * inv_scale;
+                ctx->padded[static_cast<size_t>(2 * k + 1)] = (coordinates[3 * nb + 1] - min_y) * inv_scale;
             }
 
             double pred[2] = {};
             ctx->predict_normalized(ctx->padded.data(), valence, pred);
+            ++out->calls;
             const double prop_x = pred[0] * scale + min_x;
             const double prop_y = pred[1] * scale + min_y;
-            if (!std::isfinite(prop_x) || !std::isfinite(prop_y)) continue;
-
-            const auto& inc = ctx->incident[static_cast<size_t>(v)];
-            double before = std::numeric_limits<double>::infinity();
-            for (int64_t e : inc) {
-                double det = 0.0, q = 0.0;
-                tri_quality_xy(work, triangles[3 * e], triangles[3 * e + 1], triangles[3 * e + 2], det, q);
-                if (q < before) before = q;
-            }
-
-            const double orig_x = work[3 * v];
-            const double orig_y = work[3 * v + 1];
-            work[3 * v] = prop_x;
-            work[3 * v + 1] = prop_y;
-
-            bool valid = true;
-            double after = std::numeric_limits<double>::infinity();
-            for (int64_t e : inc) {
-                double det = 0.0, q = 0.0;
-                tri_quality_xy(work, triangles[3 * e], triangles[3 * e + 1], triangles[3 * e + 2], det, q);
-                if (!std::isfinite(det) || !std::isfinite(q) || !(det > 0.0)) {
-                    valid = false;
-                    break;
-                }
-                if (q < after) after = q;
-            }
-
-            if (valid && after > before) {
-                ++out->moved;
-            } else {
-                work[3 * v] = orig_x;
-                work[3 * v + 1] = orig_y;
-            }
+            if (!std::isfinite(prop_x) || !std::isfinite(prop_y))
+                return finish(4, "VASONet produced nonfinite coordinates");
+            coordinates[3 * v] = prop_x;
+            coordinates[3 * v + 1] = prop_y;
+            out->seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         }
-    }
-    out->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - opt_started).count();
-
-    if (out->moved > 0) {
-        // Every accepted vertex update already verified det > 0 and finite quality on its 1-ring incident triangles.
-        std::memcpy(coordinates, work, static_cast<size_t>(3 * nv) * sizeof(double));
-        return finish(1);
     }
 
     return finish(0);

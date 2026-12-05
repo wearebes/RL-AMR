@@ -41,7 +41,6 @@ class VASONet(nn.Module):
         h = torch.cat([hg, ht], dim=1)
         return self.decoder(h)
 
-class quadrilateral(nn.Module):
     @staticmethod
     def init_weights(m):
         if isinstance(m, nn.Linear):
@@ -80,41 +79,93 @@ class quadrilateral(nn.Module):
 
         h = torch.cat([hg, ht], dim=1)
         return self.decoder(h)
-    
-# CNN coordinates process, 2D and 3D mode
+
 class CNNSmoothing(nn.Module):
-    def __init__(self, dim=2):
+    max_neighbors = 20
+    def __init__(self, in_channels=2):
         super().__init__()
-        assert dim in (2, 3)
-        self.features = nn.Sequential(
-            nn.Conv2d(dim, 64, kernel_size=1),
-            nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=1),
-            nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=1),
-            nn.ReLU(),
-            nn.Conv2d(64, 128, kernel_size=1),
-            nn.ReLU(),
-            nn.Conv2d(128, 1024, kernel_size=1),
-            nn.ReLU(),
+        self.encoder = nn.Sequential(
+            nn.Conv1d(in_channels, 64, kernel_size=1), nn.ReLU(),
+            nn.Conv1d(64, 64, kernel_size=1), nn.ReLU(),
+            nn.Conv1d(64, 64, kernel_size=1), nn.ReLU(),
+            nn.Conv1d(64, 128, kernel_size=1), nn.ReLU(),
+            nn.Conv1d(128, 1024, kernel_size=1), nn.ReLU(),
         )
-        self.pool = nn.MaxPool2d(kernel_size=(20, 1))
-        self.regressor = nn.Sequential(
-            nn.Linear(1024, 512),
-            nn.ReLU(),
-            nn.Linear(512, 256),
-            nn.ReLU(),
-            nn.Linear(256, dim),
+        self.pool = nn.AdaptiveMaxPool1d(1)
+        self.decoder = nn.Sequential(
+            nn.Linear(1024, 512), nn.ReLU(),
+            nn.Linear(512, 256), nn.ReLU(),
+            nn.Linear(256, in_channels),
         )
 
-    def forward(self, x):
-        B, N, D = x.shape
-        assert N == 20
-        # (B, 20, dim) -> (B, dim, 20, 1)
-        x = x.transpose(1, 2).unsqueeze(-1)
-        # (B, dim, 20, 1) -> (B, 1024, 20, 1)
-        x = self.features(x)
-        # (B, 1024, 20, 1) -> (B, 1024)
-        x = self.pool(x).flatten(1)
-        # (B, 1024) -> (B, dim)
-        return self.regressor(x)
+    def forward(self, coordinates):
+        x = coordinates.transpose(1, 2)
+        padding = self.max_neighbors - x.size(-1)
+        if padding < 0:
+            raise ValueError(f"Expected at most {self.max_neighbors} neighbors, got {x.size(-1)}")
+        if padding > 0:
+            x = nn.functional.pad(x, (0, padding))
+        x = self.encoder(x)
+        x = self.pool(x).squeeze(-1)
+        return self.decoder(x)
+
+
+class GraphConv(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv = nn.Conv1d(in_channels, out_channels, kernel_size=1)
+
+    def forward(self, x, adj_norm):
+        h = self.conv(x.transpose(1, 2)).transpose(1, 2)
+        return torch.bmm(adj_norm, h)
+
+
+class ResGCNBlock(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.act = nn.ReLU()
+        self.gcn = GraphConv(dim, dim)
+
+    def forward(self, h, a_norm):
+        return h + self.gcn(self.act(self.norm(h)), a_norm)
+
+
+class GCNSmoothing(nn.Module):
+    """Predict the displacement of node 0 from its input coordinate."""
+
+    @staticmethod
+    def init_weights(m):
+        if isinstance(m, (nn.Linear, nn.Conv1d)):
+            nn.init.xavier_uniform_(m.weight)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+    def __init__(self, in_channels=2, hidden_dim=128):
+        super().__init__()
+        self.encoder = GraphConv(in_channels, hidden_dim)
+        self.relu = nn.ReLU()
+        self.blocks = nn.ModuleList(ResGCNBlock(hidden_dim) for _ in range(4))
+        self.decoder = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, in_channels),
+        )
+        self.apply(self.init_weights)
+
+    @staticmethod
+    def normalize_adj(adj):
+        eye = torch.eye(adj.size(-1), device=adj.device, dtype=adj.dtype)
+        a_hat = adj + eye
+        deg_inv_sqrt = a_hat.sum(dim=-1).clamp(min=1e-12).rsqrt()
+        return deg_inv_sqrt.unsqueeze(-1) * a_hat * deg_inv_sqrt.unsqueeze(-2)
+
+    def forward(self, coordinates, adj):
+        a_norm = self.normalize_adj(adj)
+        center = coordinates[:, 0, :]
+        rel_coords = coordinates - center.unsqueeze(1)
+        h = self.relu(self.encoder(rel_coords, a_norm))
+        for block in self.blocks:
+            h = block(h, a_norm)
+        delta = self.decoder(h[:, 0, :])
+        return center + delta

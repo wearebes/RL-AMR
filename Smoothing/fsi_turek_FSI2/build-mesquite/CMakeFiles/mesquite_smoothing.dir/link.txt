@@ -1,0 +1,1 @@
+/usr/bin/c++ -fPIC -O3 -DNDEBUG -shared -Wl,-soname,libmesquite_smoothing.so -o libmesquite_smoothing.so CMakeFiles/mesquite_smoothing.dir/mesquite_smoothing.cpp.o  /home/yjc/.local/mesquite/2.3.0/lib/libmesquite.a -lm 

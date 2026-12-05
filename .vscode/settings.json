@@ -1,5 +1,6 @@
 {
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda",
-    "cmake.sourceDirectory": "${workspaceFolder}/Smoothing/optimization"
+    "cmake.sourceDirectory": "${workspaceFolder}/Smoothing/optimization",
+    "C_Cpp.default.compilerPath": "C:\\msys64\\ucrt64\\bin\\g++.exe"
 }

@@ -1,6 +1,5 @@
 """Standard Kratos AnalysisStage for N-body rigid-disc ALE FSI with adaptive remeshing."""
 import copy
-import csv
 import json
 import math
 from pathlib import Path
@@ -47,12 +46,13 @@ def generate_discs_mdpa(
     size_cfg: dict,
     background_mesh: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     native: MesquiteLibrary | None = None,
+    *,
+    measure_quality: bool = True,
 ) -> dict:
     """Generate body-fitted 2D triangular Kratos .mdpa for N circular discs."""
     h_min, h_max = float(size_cfg["h_min"]), float(size_cfg["h_max"])
     n_d = float(size_cfg.get("gap_cells_N_D", 3))
     slope = max(float(size_cfg.get("gradation_value", 1.25)) - 1.0, 0.15)
-    msq = native or MesquiteLibrary()
 
     disc_geom = []
     for d in discs:
@@ -264,8 +264,11 @@ def generate_discs_mdpa(
             sections.append(sub_block(ale_name, d_ids))
 
         output_mdpa.write_text("\n".join(sections))
-        _, min_mr, min_j, max_gamma = msq.measure(node_coords, tris0, with_gamma=True)
-        return dict(nodes=n_nodes, triangles=n_tris, triangles_array=tris0, max_radius_ratio=max_gamma, min_mean_ratio=min_mr, min_J=min_j)
+        stats = dict(nodes=n_nodes, triangles=n_tris, triangles_array=tris0)
+        if measure_quality:
+            _, min_q, min_j, max_gamma = (native or MesquiteLibrary()).measure(node_coords, tris0, with_gamma=True)
+            stats.update(min_mean_ratio=min_q, min_J=min_j, max_radius_ratio=max_gamma)
+        return stats
     finally:
         if bg_view is not None:
             gmsh.view.remove(bg_view)
@@ -400,14 +403,8 @@ class RigidFsiAnalysis(AnalysisStage):
         self.g_y = float(grav_p["modulus"]) * float(grav_p["direction"][1])
 
         self._tmp_dir = None
-        self._remesh_file = None
-        self._remesh_writer = None
-        self._traj_file = None
-        self._traj_writer = None
-        self._started = None
-        self._remesh_counts = dict(quality=0, size=0, both=0, rollback=0)
-        self._remesh_seconds = 0.0
-        self._unconverged_steps = 0
+        self.remesh_seconds = 0.0
+        self.mesh_mapping_seconds = 0.0
 
         self.f_model = None
         self.f_stage = None
@@ -424,11 +421,6 @@ class RigidFsiAnalysis(AnalysisStage):
         self.ref_angles = []
         self.triangles = None
         self.unique_edges = None
-        self._last_fsi_iters = 0
-        self._last_fsi_converged = True
-        self._last_fsi_residual = 0.0
-        self._last_gap_12 = float("inf")
-        self._last_f_rep_12 = 0.0
 
     def _GetSolver(self):
         return self._solver
@@ -565,11 +557,6 @@ class RigidFsiAnalysis(AnalysisStage):
             smoothing.bind(self._solver.mesh_solver, triangles=self.triangles)
 
     def Initialize(self):
-        for existing_csv in ("remeshing.csv", "trajectory.csv"):
-            if Path(existing_csv).exists():
-                raise FileExistsError(f"Refusing to overwrite existing '{existing_csv}' in {Path.cwd()}")
-
-        self._started = time.perf_counter()
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="kratos_rigid_fsi_")
 
         init_stem = self.f_settings["model_import_settings"]["input_filename"]
@@ -637,26 +624,6 @@ class RigidFsiAnalysis(AnalysisStage):
         acc_cfg = self.coup_settings["coupling_strategy_settings"]
         self.aitken = FSI.AitkenConvergenceAccelerator(K.Parameters(json.dumps(acc_cfg)))
         self.aitken.Initialize()
-
-        self._remesh_file = Path("remeshing.csv").open("w", newline="")
-        self._remesh_writer = csv.DictWriter(
-            self._remesh_file,
-            fieldnames=[
-                "record_type", "step", "time", "remesh_event", "nodes", "triangles",
-                "max_gamma", "max_size_ratio", "new_min_q", "remesh_seconds", "smoothing_calls",
-                "smoothing_selected", "smoothing_moved", "optimizer_seconds", "smoothing_seconds", "total_seconds",
-            ],
-        )
-        self._remesh_writer.writeheader()
-
-        self._traj_file = Path("trajectory.csv").open("w", newline="")
-        traj_fields = ["step", "time", "fsi_iters", "fsi_converged", "fsi_residual", "min_wall_gap"]
-        if n_d >= 2:
-            traj_fields += ["gap_12", "f_rep_12"]
-        for i in range(1, n_d + 1):
-            traj_fields += [f"x{i}", f"y{i}", f"vx{i}", f"vy{i}", f"omega{i}"]
-        self._traj_writer = csv.DictWriter(self._traj_file, fieldnames=traj_fields)
-        self._traj_writer.writeheader()
 
     def KeepAdvancingSolutionLoop(self):
         if self.time >= self.end_time - 1e-12:
@@ -831,17 +798,20 @@ class RigidFsiAnalysis(AnalysisStage):
             self.vu.SetSolutionStepValuesVector(disc_mp.Nodes, K.VELOCITY, dv_vec, 0)
             self.vu.SetSolutionStepValuesVector(disc_mp.Nodes, K.MESH_VELOCITY, dv_vec, 0)
 
-    def _do_remesh(self, reason: str, t_now: float, s_now: int, centers: list[tuple[float, float]], angles: list[float], vels: np.ndarray, precomputed=None, max_gamma=0.0, max_size_ratio=0.0):
+    def _do_remesh(self, t_now: float, s_now: int, centers: list[tuple[float, float]], angles: list[float], vels: np.ndarray, precomputed=None):
         t0 = time.perf_counter()
         old_mp = self.f_model["FluidModelPart"]
         pts, h_target = precomputed if precomputed is not None else ((p := self._coords(old_mp)), self._target_size(p, self._velocities(old_mp), centers))
         tmp_mdpa = Path(self._tmp_dir.name) / "fluid_remesh.mdpa"
         stats = generate_discs_mdpa(
             tmp_mdpa, self.width, self.height, self._disc_specs(centers), self.remesh_cfg,
-            background_mesh=(pts, self.triangles, h_target), native=self.native,
+            background_mesh=(pts, self.triangles, h_target),
+            measure_quality=False,
         )
         nm, ns = self._build_fluid_stage(str(tmp_mdpa.with_suffix("")), t_now, s_now, preserve_vtu=True)
+        mapping_started = time.perf_counter()
         self._transfer_solution(old_mp, nm["FluidModelPart"], centers, vels)
+        mapping_seconds = time.perf_counter() - mapping_started
         if getattr(self, "smoothing", None) is not None:
             self.smoothing.detach()
         self._destroy_fluid_stage(self.f_stage, self.f_model)
@@ -849,26 +819,8 @@ class RigidFsiAnalysis(AnalysisStage):
         self._refresh_topology_cache(self.f_model["FluidModelPart"], triangles=stats["triangles_array"])
         self.ref_centers = list(centers)
         self.ref_angles = list(angles)
-        sec = time.perf_counter() - t0
-        self._remesh_seconds += sec
-        self._remesh_counts[reason] += 1
-        sm = getattr(self, "smoothing", None)
-        self._remesh_writer.writerow(
-            dict(
-                record_type="remesh", step=s_now, time=t_now, remesh_event=reason,
-                nodes=stats["nodes"], triangles=stats["triangles"],
-                max_gamma=max_gamma, max_size_ratio=max_size_ratio,
-                new_min_q=stats["min_mean_ratio"],
-                remesh_seconds=sec,
-                smoothing_calls=(sm.calls if sm else 0),
-                smoothing_selected=(sm.selected if sm else 0),
-                smoothing_moved=(sm.moved if sm else 0),
-                optimizer_seconds=(sm.seconds if sm else 0.0),
-                smoothing_seconds=(sm.smoothing_seconds if sm else 0.0),
-                total_seconds=time.perf_counter() - self._started,
-            )
-        )
-        self._remesh_file.flush()
+        self.mesh_mapping_seconds += mapping_seconds
+        self.remesh_seconds += (time.perf_counter() - t0) - mapping_seconds
 
     def _solve_coupled_step(self) -> bool:
         prev_time = self.time - self.dt
@@ -914,8 +866,7 @@ class RigidFsiAnalysis(AnalysisStage):
             fluid_converged = True
             res_norm = 0.0
 
-            for it in range(1, self.max_it + 1):
-                self._last_fsi_iters = it
+            for _ in range(self.max_it):
                 self.aitken.InitializeNonLinearIteration()
                 trial_centers = []
                 for i, d in enumerate(self.discs):
@@ -932,13 +883,7 @@ class RigidFsiAnalysis(AnalysisStage):
                     )
 
                 mesh_solver.SolveSolutionStep()
-                # Reuse smoothing's C++ inversion status when active; only scan Jacobian when smoothing is off.
-                sm = getattr(self, "smoothing", None)
-                if sm is not None and sm.settings["enable_smoothing"] and sm.last_move_inverted is not None:
-                    if sm.last_move_inverted:
-                        inverted = True
-                        break
-                elif self.native.min_jacobian(self._coords(fluid_mp), self.triangles) <= 0.0:
+                if self.native.min_jacobian(self._coords(fluid_mp), self.triangles) <= 0.0:
                     inverted = True
                     break
 
@@ -946,7 +891,7 @@ class RigidFsiAnalysis(AnalysisStage):
                     self.vu.CopyVectorVar(K.MESH_VELOCITY, K.VELOCITY, disc_mp.Nodes)
                 fluid_converged = bool(fluid_sub.SolveSolutionStep())
 
-                rep_forces, self._last_gap_12, self._last_f_rep_12 = compute_repulsion_forces(
+                rep_forces, _, _ = compute_repulsion_forces(
                     trial_centers, radii, densities, thicknesses, self.fluid_density, self.g_y, self.width, self.height, self.rep_cfg
                 )
 
@@ -981,14 +926,10 @@ class RigidFsiAnalysis(AnalysisStage):
                     fluid_mp.ProcessInfo[K.STEP] = self.step - 1
                     prev_centers = [(d["x0"] + float(prev_disp[i, 0]), d["y0"] + float(prev_disp[i, 1])) for i, d in enumerate(self.discs)]
                     prev_angles = [float(prev_disp[i, 2]) for i in range(len(self.discs))]
-                    self._do_remesh("rollback", prev_time, self.step - 1, prev_centers, prev_angles, prev_vel)
+                    self._do_remesh(prev_time, self.step - 1, prev_centers, prev_angles, prev_vel)
                     continue
                 raise RuntimeError(f"Mesh inverted at step {self.step} (t={next_time:.4f}s)")
 
-            self._last_fsi_converged = bool(fsi_converged and fluid_converged)
-            if not self._last_fsi_converged:
-                self._unconverged_steps += 1
-            self._last_fsi_residual = res_norm
             for i, rb_node in enumerate(rb_nodes):
                 d_rb = rb_node.GetSolutionStepValue(K.DISPLACEMENT, 0)
                 v_rb = rb_node.GetSolutionStepValue(K.VELOCITY, 0)
@@ -996,7 +937,7 @@ class RigidFsiAnalysis(AnalysisStage):
                 omg_rb = rb_node.GetSolutionStepValue(K.ANGULAR_VELOCITY, 0)
                 self.curr_disp[i] = [float(d_rb[0]), float(d_rb[1]), float(rot_rb[2])]
                 self.curr_vel[i] = [float(v_rb[0]), float(v_rb[1]), float(omg_rb[2])]
-            return self._last_fsi_converged
+            return fsi_converged and fluid_converged
         return False
 
     def FinalizeSolutionStep(self):
@@ -1005,50 +946,18 @@ class RigidFsiAnalysis(AnalysisStage):
             s.FinalizeSolutionStep()
 
     def OutputSolutionStep(self):
-        """Write VTK and trajectory for the accepted mesh of step k (prior to any post-step remesh)."""
+        """Write VTK before adapting the mesh."""
         self.f_stage.OutputSolutionStep()
         for s in self.rb_solvers:
             s.OutputSolutionStep()
 
-        centers = [(d["x0"] + float(self.curr_disp[i, 0]), d["y0"] + float(self.curr_disp[i, 1])) for i, d in enumerate(self.discs)]
-        min_wall_gap = min(
-            min(cx - d["radius"], self.width - cx - d["radius"], cy - d["radius"], self.height - cy - d["radius"])
-            for (cx, cy), d in zip(centers, self.discs)
-        )
-        traj_row = dict(
-            step=self.step, time=self.time, fsi_iters=self._last_fsi_iters,
-            fsi_converged=self._last_fsi_converged, fsi_residual=self._last_fsi_residual,
-            min_wall_gap=min_wall_gap,
-        )
-        if len(self.discs) >= 2:
-            _, gap_12, f_rep_12 = compute_repulsion_forces(
-                centers, [d["radius"] for d in self.discs], [d["density"] for d in self.discs],
-                [d["thickness"] for d in self.discs], self.fluid_density, self.g_y, self.width, self.height, self.rep_cfg
-            )
-            traj_row["gap_12"] = gap_12
-            traj_row["f_rep_12"] = f_rep_12
-        for i in range(len(self.discs)):
-            traj_row[f"x{i + 1}"] = centers[i][0]
-            traj_row[f"y{i + 1}"] = centers[i][1]
-            traj_row[f"vx{i + 1}"] = float(self.curr_vel[i, 0])
-            traj_row[f"vy{i + 1}"] = float(self.curr_vel[i, 1])
-            traj_row[f"omega{i + 1}"] = float(self.curr_vel[i, 2])
-        self._traj_writer.writerow(traj_row)
-        if self.step % 20 == 0:
-            self._traj_file.flush()
-
     def AdaptMeshAfterOutput(self):
-        """Evaluate remesh triggers after step k's VTK and mesh_smoothing.csv have been recorded."""
+        """Evaluate remesh triggers after VTK output."""
         if not bool(self.remesh_cfg.get("enable_remesh", True)):
             return
         fluid_mp = self.f_model["FluidModelPart"]
-        sm = getattr(self, "smoothing", None)
-        if sm is not None and sm.last_step_coords is not None and len(sm.last_step_coords) == fluid_mp.NumberOfNodes():
-            pts = sm.last_step_coords
-            max_gamma = float(sm.last_step_max_gamma)
-        else:
-            pts = self._coords(fluid_mp)
-            _, max_gamma = self.native.jacobian_and_gamma(pts, self.triangles)
+        pts = self._coords(fluid_mp)
+        _, max_gamma = self.native.jacobian_and_gamma(pts, self.triangles)
         trig_q = max_gamma > float(self.remesh_cfg.get("radius_ratio_max", 3.0))
         quality_only = bool(self.remesh_cfg.get("quality_only", False))
 
@@ -1062,7 +971,6 @@ class RigidFsiAnalysis(AnalysisStage):
         vels = self._velocities(fluid_mp)
         h_target = self._target_size(pts, vels, centers)
 
-        max_size_ratio = 1.0
         trig_s = False
         if not quality_only:
             edges = self.unique_edges
@@ -1080,39 +988,9 @@ class RigidFsiAnalysis(AnalysisStage):
             trig_s = max_size_ratio > float(self.remesh_cfg.get("size_ratio_alpha", 1.5))
 
         if trig_q or trig_s:
-            event = "both" if (trig_q and trig_s) else ("quality" if trig_q else "size")
-            self._do_remesh(event, self.time, self.step, centers, angles, self.curr_vel, precomputed=(pts, h_target), max_gamma=max_gamma, max_size_ratio=max_size_ratio)
+            self._do_remesh(self.time, self.step, centers, angles, self.curr_vel, precomputed=(pts, h_target))
 
     def Finalize(self):
-        if self.f_model is not None and self._remesh_writer is not None:
-            mp = self.f_model["FluidModelPart"]
-            sm = getattr(self, "smoothing", None)
-            c = self._remesh_counts
-            self._remesh_writer.writerow(
-                dict(
-                    record_type="summary",
-                    step=self.step,
-                    time=self.time,
-                    remesh_event=f"total={sum(c.values())},quality={c['quality']},size={c['size']},both={c['both']},rollback={c['rollback']},unconverged={self._unconverged_steps}",
-                    nodes=mp.NumberOfNodes(),
-                    triangles=mp.NumberOfElements(),
-                    max_gamma="",
-                    max_size_ratio="",
-                    new_min_q="",
-                    remesh_seconds=self._remesh_seconds,
-                    smoothing_calls=(sm.calls if sm else 0),
-                    smoothing_selected=(sm.selected if sm else 0),
-                    smoothing_moved=(sm.moved if sm else 0),
-                    optimizer_seconds=(sm.seconds if sm else 0.0),
-                    smoothing_seconds=(sm.smoothing_seconds if sm else 0.0),
-                    total_seconds=time.perf_counter() - self._started,
-                )
-            )
-            self._remesh_file.close()
-            self._remesh_writer = None
-        if self._traj_file is not None:
-            self._traj_file.close()
-            self._traj_file = None
         if getattr(self, "smoothing", None) is not None:
             self.smoothing.detach()
         self._destroy_fluid_stage(self.f_stage, self.f_model)

@@ -2,6 +2,7 @@
 #include "Mesquite_all_headers.hpp"
 #include "ElementQM.hpp"
 #include "ObjectiveFunctionTemplate.hpp"
+#include "LaplacianSmoother.hpp"
 #include "SmartLaplacianSmoother.hpp"
 #include <algorithm>
 #include <chrono>
@@ -20,19 +21,34 @@ extern "C"
 {
     struct SmoothingResult
     {
-        int32_t status; // 0 skipped, 1 accepted, 2 rejected, 3 invalid args, 4 exception, 5 inverted input mesh
-        int32_t called;
-        int32_t selected;
-        int32_t moved;
+        int64_t calls;
         double seconds;
     };
-    int mesquite_smoothing_abi() { return 7; }
+    int mesquite_smoothing_abi() { return 9; }
     const char *mesquite_smoothing_version() { return Mesquite::version_string(false); }
 }
 
 namespace
 {
     constexpr double kTwoSqrt3 = 3.4641016151377545870548926830117447338856105076207612561116139589;
+
+    template <class Optimizer>
+    class CountedOptimizer : public Optimizer
+    {
+    public:
+        using Optimizer::Optimizer;
+        int64_t calls = 0;
+        double seconds = 0.0;
+
+    protected:
+        void optimize_vertex_positions(PatchData &patch, MsqError &err) override
+        {
+            calls += patch.num_free_vertices();
+            const auto started = std::chrono::steady_clock::now();
+            Optimizer::optimize_vertex_positions(patch, err);
+            seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        }
+    };
 
     inline bool tri_metrics_xy(const double *x, int64_t a, int64_t b, int64_t c,
                                double &det, double &q, double *gamma = nullptr)
@@ -322,18 +338,16 @@ extern "C" int mesquite_smooth(
     error[0] = 0;
     auto fail = [&](int status, const std::string &msg)
     {
-        out->status = status;
         std::snprintf(error, error_size, "%s", msg.c_str());
         return status;
     };
-    const bool invalid_method = (method != 0 && method != 1);
+    const bool invalid_method = (method < 0 || method > 2);
     const bool invalid_prcg = (method == 0) && (inner_limit < 1 || !std::isfinite(regularization_delta) || regularization_delta <= 0 || !std::isfinite(softmin_alpha) || softmin_alpha <= 0);
-    if (!tri || ne <= 0 || !boundary || !valid_vertices_and_plane(nv, x) || invalid_method || budget < 0 || budget > std::numeric_limits<int32_t>::max() || !std::isfinite(threshold) || threshold < 0 || threshold > 1 || outer_limit < 1 || invalid_prcg)
+    if (!tri || ne <= 0 || !boundary || !valid_vertices_and_plane(nv, x) || invalid_method || budget < 0 || !std::isfinite(threshold) || threshold < 0 || threshold > 1 || outer_limit < 1 || invalid_prcg)
         return fail(3, "Invalid bridge arguments");
 
-    // 1. Single fast entry pass: validate orientation & collect candidate flags without constructing ArrayMesh/QualityAssessor.
+    // Collect vertices of low-quality elements, including inverted elements.
     std::vector<unsigned char> candidate(static_cast<size_t>(nv), 0);
-    double min_q = std::numeric_limits<double>::infinity();
     for (int64_t e = 0; e < ne; ++e)
     {
         const int64_t a = tri[3 * e], b = tri[3 * e + 1], c = tri[3 * e + 2];
@@ -341,37 +355,25 @@ extern "C" int mesquite_smooth(
             return fail(3, "Out-of-range triangle connectivity");
         double det = 0.0, q = 0.0;
         if (!tri_metrics_xy(x, a, b, c, det, q))
-        {
-            if (!std::isfinite(det))
-                return fail(3, "Nonfinite signed Jacobian");
-            return fail(5, "Input mesh has degenerate zero-length triangle");
-        }
-        if (!(det > 0.0))
-            return fail(5, "Input mesh has inverted or degenerate elements");
-        if (q < min_q)
-            min_q = q;
-        if (q < threshold)
+            return fail(3, "Nonfinite or undefined triangle geometry");
+        if (det <= 0.0 || q < threshold)
         {
             candidate[static_cast<size_t>(a)] = 1;
             candidate[static_cast<size_t>(b)] = 1;
             candidate[static_cast<size_t>(c)] = 1;
         }
     }
-    if (min_q >= threshold || budget == 0)
-        return 0;
-
     std::vector<unsigned char> is_free(static_cast<size_t>(nv), 0);
-    std::vector<int64_t> free_ids;
-    for (int64_t i = 0; i < nv && out->selected < budget; ++i)
+    int64_t selected = 0;
+    for (int64_t i = 0; i < nv && selected < budget; ++i)
     {
         if (candidate[static_cast<size_t>(i)] && !boundary[i])
         {
             is_free[static_cast<size_t>(i)] = 1;
-            free_ids.push_back(i);
-            ++out->selected;
+            ++selected;
         }
     }
-    if (!out->selected)
+    if (!selected)
         return 0;
 
     // 2. Build compact active 1-ring submesh containing ONLY triangles incident to free vertices,
@@ -406,7 +408,7 @@ extern "C" int mesquite_smooth(
     std::vector<double> sub_x(3 * sub_nv);
     std::vector<int> sub_fixed(sub_nv, 1);
     std::vector<size_t> sub_free_slots;
-    sub_free_slots.reserve(free_ids.size());
+    sub_free_slots.reserve(static_cast<size_t>(selected));
     for (size_t s = 0; s < sub_nv; ++s)
     {
         const int64_t g = sub_to_global[s];
@@ -435,11 +437,12 @@ extern "C" int mesquite_smooth(
         MsqError err;
         RegularizedMeanRatio metric(regularization_delta);
         SoftMinObjective objective(&metric, softmin_alpha);
-        ConjugateGradient prcg_optimizer(&objective);
-        SmartLaplacianSmoother smart_laplacian;
+        CountedOptimizer<ConjugateGradient> prcg_optimizer(&objective);
+        CountedOptimizer<LaplacianSmoother> laplacian;
+        CountedOptimizer<SmartLaplacianSmoother> smart_laplacian;
         TerminationCriterion inner, outer;
         outer.add_iteration_limit(outer_limit);
-        VertexMover *optimizer = nullptr;
+        VertexMover *optimizer = &laplacian;
         if (method == 0)
         {
             prcg_optimizer.use_element_on_vertex_patch();
@@ -449,64 +452,28 @@ extern "C" int mesquite_smooth(
         else
         {
             inner.add_iteration_limit(1);
-            optimizer = &smart_laplacian;
+            if (method == 2)
+                optimizer = &smart_laplacian;
         }
         optimizer->set_inner_termination_criterion(&inner);
         optimizer->set_outer_termination_criterion(&outer);
         InstructionQueue queue;
         queue.set_master_quality_improver(optimizer, err);
         if (err)
-            return fail(2, error_text(err));
-        const auto start = std::chrono::steady_clock::now();
-        out->called = 1;
-        try
-        {
-            queue.run_instructions(&assoc, err);
-        }
-        catch (...)
-        {
-            out->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            throw;
-        }
-        out->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-
-        // 3. Validate ONLY the compact submesh before writing changed free vertices back to x.
-        std::string rejection;
+            return fail(4, error_text(err));
+        queue.run_instructions(&assoc, err);
+        out->calls = prcg_optimizer.calls + laplacian.calls + smart_laplacian.calls;
+        out->seconds = prcg_optimizer.seconds + laplacian.seconds + smart_laplacian.seconds;
         if (err)
-            rejection = error_text(err);
+            return fail(4, error_text(err));
         for (size_t s : sub_free_slots)
         {
             if (!std::isfinite(sub_x[3 * s]) || !std::isfinite(sub_x[3 * s + 1]) || !std::isfinite(sub_x[3 * s + 2]))
-            {
-                rejection = "Optimized coordinates are nonfinite";
-                break;
-            }
-            if (sub_x[3 * s + 2] != plane_z)
-            {
-                rejection = "Mesquite moved a vertex out of the XY plane";
-                break;
-            }
+                return fail(4, "Optimized coordinates are nonfinite");
         }
-        for (size_t k = 0; k < sub_ne && rejection.empty(); ++k)
-        {
-            double det = 0.0, q = 0.0;
-            if (!tri_metrics_xy(sub_x.data(), static_cast<int64_t>(sub_conn[3 * k]), static_cast<int64_t>(sub_conn[3 * k + 1]), static_cast<int64_t>(sub_conn[3 * k + 2]), det, q) || !(det > 0.0))
-                rejection = "Post-smoothing local triangle inverted or degenerate";
-        }
-        if (!rejection.empty())
-            return fail(2, rejection);
-
         for (size_t s : sub_free_slots)
-        {
-            const int64_t g = sub_to_global[s];
-            if (std::memcmp(&sub_x[3 * s], x + 3 * g, 3 * sizeof(double)))
-            {
-                std::memcpy(x + 3 * g, &sub_x[3 * s], 3 * sizeof(double));
-                ++out->moved;
-            }
-        }
-        out->status = 1;
-        return 1;
+            std::memcpy(x + 3 * sub_to_global[s], &sub_x[3 * s], 3 * sizeof(double));
+        return 0;
     }
     catch (const std::exception &e)
     {

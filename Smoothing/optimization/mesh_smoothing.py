@@ -1,4 +1,4 @@
-"""Unified Kratos mesh smoothing & quality bridge: Mesquite (PR-CG, Smart Laplacian) and C++ VASONet."""
+"""Kratos mesh smoothing with Mesquite and VASONet."""
 import csv
 import ctypes as ct
 import importlib
@@ -18,10 +18,10 @@ DEFAULT_SETTINGS = {
     "enable_smoothing": False,
     "method": "none",
     "quality_threshold": 0.5,
-    "max_selected_vertices": 100,
+    "max_selected_vertices": None,
     "inner_iteration_limit": 10,
-    "outer_iteration_limit": 1,
-    "regularization_delta": 2.5e-05,
+    "outer_iteration_limit": 10,
+    "regularization_delta": 1e-10,
     "softmin_alpha": 50.0,
     "library_path": str(OPT_DIR / "build-mesquite" / "libmesquite_smoothing.so"),
     "model_path": str(SMOOTHING_DIR / "data" / "model" / "MLP_tri.bin"),
@@ -29,9 +29,7 @@ DEFAULT_SETTINGS = {
 
 
 class NativeResult(ct.Structure):
-    _fields_ = [(name, ct.c_int32) for name in ("status", "called", "selected", "moved")] + [
-        ("seconds", ct.c_double)
-    ]
+    _fields_ = [("calls", ct.c_int64), ("seconds", ct.c_double)]
 
 
 def _resolve_asset(raw_path: str, swap_shared_ext: bool = False) -> Path:
@@ -77,8 +75,8 @@ class MesquiteLibrary:
     def _init_lib(self, resolved: str):
         self.library = ct.CDLL(resolved)
         self.library.mesquite_smoothing_abi.restype = ct.c_int
-        if self.library.mesquite_smoothing_abi() != 7:
-            raise RuntimeError("Incompatible Mesquite bridge ABI: expected ABI 7, rebuild libmesquite_smoothing")
+        if self.library.mesquite_smoothing_abi() != 9:
+            raise RuntimeError("Incompatible Mesquite bridge ABI: expected ABI 9, rebuild libmesquite_smoothing")
         self.library.mesquite_smoothing_version.restype = ct.c_char_p
         self.version = self.library.mesquite_smoothing_version().decode()
         if "2.3.0" not in self.version:
@@ -156,20 +154,26 @@ class MesquiteLibrary:
         method = settings["method"]
         if method == "prcg":
             method_id = 0
-        elif method == "smart_laplacian":
+        elif method == "laplacian":
             method_id = 1
+        elif method == "smart_laplacian":
+            method_id = 2
         else:
             raise ValueError(f"MesquiteLibrary does not support method: {method}")
+        max_vertices = settings["max_selected_vertices"]
+        budget = len(coordinates) if max_vertices is None else max_vertices
         result = NativeResult()
         message = ct.create_string_buffer(4096)
-        self.run(
+        status = self.run(
             len(coordinates), coordinates, len(triangles), triangles, fixed,
-            method_id, settings["quality_threshold"], settings["max_selected_vertices"],
+            method_id, settings["quality_threshold"], budget,
             settings["inner_iteration_limit"], settings["outer_iteration_limit"],
             settings["regularization_delta"], settings["softmin_alpha"],
             ct.byref(result), message, len(message),
         )
-        return result, message.value.decode("utf8", errors="replace")
+        if status:
+            raise RuntimeError(message.value.decode("utf8", errors="replace") or f"Smoothing failed with status {status}")
+        return result
 
 
 class VasonetOptimizer:
@@ -184,8 +188,8 @@ class VasonetOptimizer:
         lib = ct.CDLL(key)
         array = np.ctypeslib.ndpointer
         lib.vasonet_smoothing_abi.restype = ct.c_int
-        if lib.vasonet_smoothing_abi() != 2:
-            raise RuntimeError("Incompatible VASONet C++ bridge ABI: expected ABI 2, rebuild libvasonet_smoothing")
+        if lib.vasonet_smoothing_abi() != 3:
+            raise RuntimeError("Incompatible VASONet C++ bridge ABI: expected ABI 3, rebuild libvasonet_smoothing")
         lib.vasonet_create.argtypes = [
             ct.c_char_p, ct.c_int64, ct.c_int64,
             array(np.int64, ndim=2, flags="C_CONTIGUOUS"),
@@ -231,19 +235,23 @@ class VasonetOptimizer:
             self._handle = None
 
     def smooth(self, coordinates, triangles, fixed, settings):
+        max_vertices = settings["max_selected_vertices"]
+        budget = len(coordinates) if max_vertices is None else max_vertices
         result = NativeResult()
         message = ct.create_string_buffer(4096)
-        self._lib.vasonet_smooth(
+        status = self._lib.vasonet_smooth(
             self._handle,
             len(coordinates), coordinates,
             len(triangles), triangles,
             fixed,
             settings["quality_threshold"],
-            settings["max_selected_vertices"],
+            budget,
             settings["outer_iteration_limit"],
             ct.byref(result), message, len(message),
         )
-        return result, message.value.decode("utf8", errors="replace")
+        if status:
+            raise RuntimeError(message.value.decode("utf8", errors="replace") or f"Smoothing failed with status {status}")
+        return result
 
 
 def normalize_smoothing_settings(raw) -> dict:
@@ -259,8 +267,10 @@ def normalize_smoothing_settings(raw) -> dict:
     if method in ("o", "none", "off", ""):
         cfg["method"] = "none"
         cfg["enable_smoothing"] = False
-    elif method in ("prcg", "smart_laplacian", "vasonet"):
+    elif method in ("prcg", "laplacian", "smart_laplacian", "vasonet"):
         cfg["method"] = method
+        if method != "prcg":
+            cfg["inner_iteration_limit"] = 1
         if "enable_smoothing" not in user_cfg:
             cfg["enable_smoothing"] = True
     else:
@@ -268,104 +278,67 @@ def normalize_smoothing_settings(raw) -> dict:
     return cfg
 
 
+TIMING_FIELDS = (
+    "optimizer_calls", "optimizer_seconds", "mesh_motion_seconds",
+    "remesh_seconds", "mesh_mapping_seconds", "total_seconds",
+)
+
+
 class MeshSmoothing:
-    """Single Kratos MoveMesh smoothing hook with unified C++ Mesquite quality assessment."""
+    """Apply smoothing and time the Kratos mesh solver across remeshes."""
 
-    def __init__(self, mesh_solver, settings=None, output_dir=".", triangles: np.ndarray | None = None):
-        self._init_with_triangles(mesh_solver, settings, output_dir, triangles)
-
-    def _init_with_triangles(self, mesh_solver, settings=None, output_dir=".", triangles: np.ndarray | None = None):
+    def __init__(self, mesh_solver, settings=None, triangles: np.ndarray | None = None):
         self.settings = normalize_smoothing_settings(settings)
         if not 0.0 <= self.settings["quality_threshold"] <= 1.0:
             raise ValueError("quality_threshold must be between 0 and 1")
-        for name in ("max_selected_vertices", "inner_iteration_limit", "outer_iteration_limit"):
+        max_vertices = self.settings["max_selected_vertices"]
+        if max_vertices is not None:
+            self.settings["max_selected_vertices"] = int(max_vertices)
+            if self.settings["max_selected_vertices"] < 0:
+                raise ValueError(f"Invalid max_selected_vertices: {max_vertices}")
+        for name in ("inner_iteration_limit", "outer_iteration_limit"):
             value = int(self.settings[name])
             self.settings[name] = value
-            if value < (0 if name == "max_selected_vertices" else 1):
+            if value < 1:
                 raise ValueError(f"Invalid {name}: {value}")
 
         self.vu = K.VariableUtils()
-        # Always load MesquiteLibrary so all cases & methods share identical C++ quality/Jacobian checks.
-        self.native = MesquiteLibrary(self.settings["library_path"])
         self.mesh_solver = None
-        self.part = None
-        self.original_move = None
-        self.triangles = None
-        self.reference = None
-        self.coordinates = None
-        self._disp_buf = None
-        self.fixed = None
-        self.optimizer = None
-        self.last_move_inverted = None
-        self.last_step_coords = None
-        self.last_step_max_gamma = None
-
-        self.calls = self.step_calls = 0
-        self.selected = self.step_selected = 0
-        self.moved = self.step_moved = 0
-        self.rejections = self.step_rejections = 0
-        self.seconds = self.step_seconds = 0.0
-        self.smoothing_seconds = self.step_smoothing_seconds = 0.0
-        self.closed = False
-
-        self.output = Path(output_dir)
-        self.output.mkdir(parents=True, exist_ok=True)
-        csv_path = self.output / "mesh_smoothing.csv"
-        if csv_path.exists():
-            raise FileExistsError(f"Refusing to overwrite previous smoothing records in {self.output}")
-        self.file = csv_path.open("w", newline="")
-        self.writer = csv.DictWriter(
-            self.file,
-            fieldnames=[
-                "record_type", "step", "time", "min_J", "min_q", "mean_q",
-                "optimizer_calls", "selected_vertices", "moved_vertices",
-                "optimizer_seconds", "smoothing_seconds", "rejected_calls",
-                "reason", "total_seconds", "completed",
-            ],
-        )
-        self.writer.writeheader()
-
-        self.bind(mesh_solver, triangles=triangles)
-
-        obj_name = {
-            "prcg": "regularized_mean_ratio_logsumexp",
-            "smart_laplacian": "mesquite_smart_laplacian",
-            "vasonet": "vasonet_cpp_fp64",
-            "none": "none",
-        }[self.settings["method"]]
-        self._row(
-            "configuration",
-            reason=json.dumps(
-                dict(
-                    settings=self.settings,
-                    kratos_version=K.KratosGlobals.Kernel.Version(),
-                    mesquite_version=self.native.version,
-                    threads=K.ParallelUtilities.GetNumThreads(),
-                    jacobian="2*signed_area, XY, m^2",
-                    optimization_objective=obj_name,
-                    reported_quality="mesquite_ideal_weight_mean_ratio",
-                    candidate_order="ascending_node_id",
-                    bridge_abi=7,
-                )
-            ),
-        )
+        self.optimizer_calls = 0
+        self.optimizer_seconds = 0.0
+        self.mesh_motion_seconds = 0.0
+        self._smoothing_elapsed = 0.0
+        self.bind(mesh_solver, triangles)
 
     def detach(self):
-        if self.mesh_solver is not None and self.original_move is not None:
+        if self.mesh_solver is not None:
             self.mesh_solver.MoveMesh = self.original_move
-            if hasattr(self.mesh_solver, "_smoothing_hook"):
-                del self.mesh_solver._smoothing_hook
-        self.original_move = None
-        self.mesh_solver = None
-        self.last_move_inverted = None
-        self.last_step_coords = None
-        self.last_step_max_gamma = None
+            self.mesh_solver.SolveSolutionStep = self.original_solve
+            self.mesh_solver = None
+            self.original_move = None
+            self.original_solve = None
+            self.optimizer = None
 
     def bind(self, mesh_solver, triangles: np.ndarray | None = None):
-        """Attach (or re-attach after topological remeshing) to a Kratos mesh motion solver."""
         self.detach()
-        if hasattr(mesh_solver, "_smoothing_hook"):
-            raise RuntimeError("Mesh smoothing is already installed on this mesh_solver")
+        if self.settings["enable_smoothing"]:
+            self._bind_optimizer(mesh_solver, triangles)
+
+        self.mesh_solver = mesh_solver
+        self.original_move = mesh_solver.MoveMesh
+        self.original_solve = mesh_solver.SolveSolutionStep
+        hook = weakref.proxy(self)
+
+        def move_mesh():
+            return hook._move_mesh()
+
+        def solve_mesh():
+            return hook._solve_mesh()
+
+        mesh_solver.MoveMesh = move_mesh
+        mesh_solver.SolveSolutionStep = solve_mesh
+
+    def _bind_optimizer(self, mesh_solver, triangles):
         part = mesh_solver.GetMeshMotionSolvingStrategy().GetModelPart() if not hasattr(mesh_solver, "mesh_model_part") else mesh_solver.mesh_model_part
         if part.GetCommunicator().GetDataCommunicator().Size() != 1:
             raise ValueError("MeshSmoothing supports serial/OpenMP runs, not MPI")
@@ -373,7 +346,6 @@ class MeshSmoothing:
             raise ValueError("MeshSmoothing supports 2D triangular meshes only")
 
         self.part = part
-        self.mesh_solver = mesh_solver
         if triangles is not None:
             self.triangles = np.ascontiguousarray(triangles, dtype=np.int64)
         else:
@@ -386,154 +358,56 @@ class MeshSmoothing:
             self.triangles = np.array([[id_to_index[n.Id] for n in e.GetGeometry()] for e in part.Elements], dtype=np.int64)
         self.reference = np.asarray(self.vu.GetInitialPositionsVector(part.Nodes, 3), dtype=np.float64).reshape(-1, 3)
         self.coordinates = np.empty_like(self.reference)
-        self._disp_buf = np.empty_like(self.reference)
         boundary_ids = {n.Id for c in part.Conditions for n in c.GetGeometry()}
         self.fixed = np.array(
             [
-                1
-                if (
-                    n.Id in boundary_ids
-                    or n.Is(K.INTERFACE)
-                    or n.IsFixed(K.MESH_DISPLACEMENT_X)
-                    or n.IsFixed(K.MESH_DISPLACEMENT_Y)
-                )
-                else 0
+                int(n.Id in boundary_ids or n.Is(K.INTERFACE)
+                    or n.IsFixed(K.MESH_DISPLACEMENT_X) or n.IsFixed(K.MESH_DISPLACEMENT_Y))
                 for n in part.Nodes
             ],
             dtype=np.int32,
         )
-        # Validate reference mesh via C++ Mesquite QualityAssessor
-        self.native.measure(self.reference, self.triangles, allow_inverted=False)
+        if self.settings["method"] == "vasonet":
+            self.optimizer = VasonetOptimizer(self.settings, self.triangles, len(self.reference))
+        else:
+            self.optimizer = MesquiteLibrary(self.settings["library_path"])
 
-        if self.settings["enable_smoothing"]:
-            if self.settings["method"] in ("prcg", "smart_laplacian"):
-                self.optimizer = self.native
-            elif self.settings["method"] == "vasonet":
-                self.optimizer = VasonetOptimizer(self.settings, self.triangles, len(self.reference))
-
-            self.original_move = mesh_solver.MoveMesh
-            hook = weakref.ref(self)
-
-            def move_mesh():
-                owner = hook()
-                if owner is None:
-                    raise RuntimeError("Mesh smoothing hook was destroyed without detaching")
-                return owner._move_mesh()
-
-            mesh_solver.MoveMesh = move_mesh
-            mesh_solver._smoothing_hook = True
-
-    def _row(self, record_type, **values):
-        step = int(self.part.ProcessInfo[K.STEP]) if self.part is not None else 0
-        curr_t = float(self.part.ProcessInfo[K.TIME]) if self.part is not None else 0.0
-        self.writer.writerow(dict(record_type=record_type, step=step, time=curr_t, **values))
-        if record_type != "step" or step % 50 == 0:
-            self.file.flush()
-
-    def _reject(self, reason):
-        self.rejections += 1
-        self.step_rejections += 1
-        self._row("rejection", reason=reason)
+    def _solve_mesh(self):
+        motion_before = self.mesh_motion_seconds
+        smoothing_before = self._smoothing_elapsed
+        started = time.perf_counter()
+        try:
+            return self.original_solve()
+        finally:
+            # The original solve can call MoveMesh. Include it once and exclude smoothing.
+            elapsed = time.perf_counter() - started
+            self.mesh_motion_seconds = motion_before + elapsed - (self._smoothing_elapsed - smoothing_before)
 
     def _move_mesh(self):
+        if self.settings["enable_smoothing"]:
+            started = time.perf_counter()
+            try:
+                if len(self.part.Nodes) != len(self.reference) or len(self.part.Elements) != len(self.triangles):
+                    self._bind_optimizer(self.mesh_solver, None)
+                nodes = self.part.Nodes
+                disp = np.asarray(self.vu.GetSolutionStepValuesVector(nodes, K.MESH_DISPLACEMENT, 0, 3), dtype=np.float64).reshape(-1, 3)
+                np.add(self.reference, disp, out=self.coordinates)
+                result = self.optimizer.smooth(self.coordinates, self.triangles, self.fixed, self.settings)
+                self.optimizer_calls += result.calls
+                self.optimizer_seconds += result.seconds
+                if result.calls:
+                    np.subtract(self.coordinates, self.reference, out=self.coordinates)
+                    self.vu.SetSolutionStepValuesVector(
+                        nodes, K.MESH_DISPLACEMENT, K.Vector(self.coordinates.ravel()), 0
+                    )
+            finally:
+                self._smoothing_elapsed += time.perf_counter() - started
+
         started = time.perf_counter()
         try:
-            if len(self.part.Nodes) != len(self.reference) or len(self.part.Elements) != len(self.triangles):
-                ms = self.mesh_solver
-                orig = self.original_move
-                self.detach()
-                ms.MoveMesh = orig
-                self.bind(ms)
-            nodes = self.part.Nodes
-            disp = np.asarray(self.vu.GetSolutionStepValuesVector(nodes, K.MESH_DISPLACEMENT, 0, 3), dtype=np.float64).reshape(-1, 3)
-            np.add(self.reference, disp, out=self.coordinates)
-            self._smooth(nodes, disp)
+            return self.original_move()
         finally:
-            elapsed = time.perf_counter() - started
-            self.smoothing_seconds += elapsed
-            self.step_smoothing_seconds += elapsed
-        return self.original_move()
-
-    def _smooth(self, nodes, disp):
-        result, message = self.optimizer.smooth(self.coordinates, self.triangles, self.fixed, self.settings)
-        self.calls += int(result.called)
-        self.step_calls += int(result.called)
-        self.selected += int(result.selected)
-        self.step_selected += int(result.selected)
-        self.moved += int(result.moved)
-        self.step_moved += int(result.moved)
-        self.seconds += float(result.seconds)
-        self.step_seconds += float(result.seconds)
-        if result.status in (3, 4):
-            raise RuntimeError("Smoothing bridge error: " + message)
-        self.last_move_inverted = (result.status == 5)
-        if result.status == 0:
-            return
-        if result.status != 1:
-            # status=2 (post-smoothing rejection) or status=5 (input ALE displacement already inverted mesh):
-            # leave MESH_DISPLACEMENT untouched so outer coupling/remeshing can handle rollback recovery.
-            self._reject(message or f"Rejected with native status {result.status}")
-            return
-        if result.moved == 0:
-            return
-
-        try:
-            np.subtract(self.coordinates, self.reference, out=self._disp_buf)
-            self.vu.SetSolutionStepValuesVector(
-                nodes, K.MESH_DISPLACEMENT, K.Vector(self._disp_buf.ravel()), 0
-            )
-        except Exception as error:
-            self.vu.SetSolutionStepValuesVector(nodes, K.MESH_DISPLACEMENT, K.Vector(disp.ravel()), 0)
-            self._reject(f"{type(error).__name__}: {error}")
-
-    def record_step(self):
-        started = time.perf_counter()
-        current = np.asarray(self.vu.GetCurrentPositionsVector(self.part.Nodes, 3), dtype=np.float64).reshape(-1, 3)
-        mean_q, min_q, min_j, max_gamma = self.native.measure(current, self.triangles, allow_inverted=True, with_gamma=True)
-        self.last_step_coords = current
-        self.last_step_max_gamma = max_gamma
-        elapsed = time.perf_counter() - started
-        self.smoothing_seconds += elapsed
-        self.step_smoothing_seconds += elapsed
-        self._row(
-            "step",
-            min_J=min_j,
-            min_q=min_q,
-            mean_q=mean_q,
-            optimizer_calls=self.step_calls,
-            selected_vertices=self.step_selected,
-            moved_vertices=self.step_moved,
-            optimizer_seconds=self.step_seconds,
-            smoothing_seconds=self.step_smoothing_seconds,
-            rejected_calls=self.step_rejections,
-        )
-        self.step_calls = self.step_selected = self.step_moved = self.step_rejections = 0
-        self.step_seconds = self.step_smoothing_seconds = 0.0
-
-    def close(self, total_seconds, completed=False):
-        if self.closed:
-            return
-        self.detach()
-        self._row(
-            "summary",
-            total_seconds=total_seconds,
-            completed=bool(completed),
-            optimizer_calls=self.calls,
-            selected_vertices=self.selected,
-            moved_vertices=self.moved,
-            optimizer_seconds=self.seconds,
-            smoothing_seconds=self.smoothing_seconds,
-            rejected_calls=self.rejections,
-        )
-        self.file.close()
-        self.closed = True
-
-
-def attach_smoothing(mesh_solver, settings=None, output_dir=".", triangles: np.ndarray | None = None) -> MeshSmoothing:
-    """Attach unified mesh smoothing hook to any Kratos mesh motion solver."""
-    ms = MeshSmoothing.__new__(MeshSmoothing)
-    ms._init_with_triangles(mesh_solver, settings, output_dir, triangles)
-    return ms
+            self.mesh_motion_seconds += time.perf_counter() - started
 
 
 def CreateAnalysisStageWithFlushInstance(cls, global_model, parameters, smoothing_settings=None):
@@ -549,7 +423,7 @@ def CreateAnalysisStageWithFlushInstance(cls, global_model, parameters, smoothin
 
         def Initialize(self):
             super().Initialize()
-            self.smoothing = attach_smoothing(
+            self.smoothing = MeshSmoothing(
                 self._GetSolver().mesh_solver, smoothing_settings, triangles=getattr(self, "triangles", None)
             )
             sys.stdout.flush()
@@ -564,19 +438,8 @@ def CreateAnalysisStageWithFlushInstance(cls, global_model, parameters, smoothin
 
         def OutputSolutionStep(self):
             super().OutputSolutionStep()
-            if self.smoothing is not None:
-                self.smoothing.record_step()
             if hasattr(self, "AdaptMeshAfterOutput"):
                 self.AdaptMeshAfterOutput()
-
-        def CloseSmoothing(self, completed=False):
-            if self.smoothing is not None:
-                self.smoothing.close(time.perf_counter() - self.started, completed)
-
-        def Finalize(self):
-            completed = not self.KeepAdvancingSolutionLoop()
-            super().Finalize()
-            self.CloseSmoothing(completed)
 
     return AnalysisStageWithFlush(global_model, parameters)
 
@@ -610,8 +473,22 @@ def run_kratos_main(argv=None):
     )
     try:
         simulation.Run()
+        smoothing = simulation.smoothing
+        values = (
+            smoothing.optimizer_calls,
+            smoothing.optimizer_seconds,
+            smoothing.mesh_motion_seconds,
+            getattr(simulation, "remesh_seconds", 0.0),
+            getattr(simulation, "mesh_mapping_seconds", 0.0),
+            time.perf_counter() - simulation.started,
+        )
+        with Path("mesh_smoothing.csv").open("x", newline="") as timing_file:
+            writer = csv.writer(timing_file)
+            writer.writerow(TIMING_FIELDS)
+            writer.writerow(values)
     finally:
-        simulation.CloseSmoothing(False)
+        if simulation.smoothing is not None:
+            simulation.smoothing.detach()
         mesh_solver = getattr(simulation._GetSolver(), "mesh_solver", None)
         if mesh_solver is not None and hasattr(mesh_solver, "_mesh_motion_solving_strategy"):
             del mesh_solver._mesh_motion_solving_strategy

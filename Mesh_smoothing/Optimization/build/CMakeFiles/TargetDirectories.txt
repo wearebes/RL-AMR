@@ -1,0 +1,3 @@
+/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles/mesh_smoothing.dir
+/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles/edit_cache.dir
+/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles/rebuild_cache.dir
