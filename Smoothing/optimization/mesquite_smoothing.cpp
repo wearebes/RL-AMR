@@ -2,6 +2,7 @@
 #include "Mesquite_all_headers.hpp"
 #include "ElementQM.hpp"
 #include "ObjectiveFunctionTemplate.hpp"
+#include "SmartLaplacianSmoother.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -19,18 +20,50 @@ extern "C"
 {
     struct SmoothingResult
     {
-        int32_t status; // 0 skipped, 1 accepted, 2 rejected, 3 invalid input, 4 exception
+        int32_t status; // 0 skipped, 1 accepted, 2 rejected, 3 invalid args, 4 exception, 5 inverted input mesh
         int32_t called;
         int32_t selected;
         int32_t moved;
         double seconds;
     };
-    int mesquite_smoothing_abi() { return 5; }
+    int mesquite_smoothing_abi() { return 7; }
     const char *mesquite_smoothing_version() { return Mesquite::version_string(false); }
 }
 
 namespace
 {
+    constexpr double kTwoSqrt3 = 3.4641016151377545870548926830117447338856105076207612561116139589;
+
+    inline bool tri_metrics_xy(const double *x, int64_t a, int64_t b, int64_t c,
+                               double &det, double &q, double *gamma = nullptr)
+    {
+        const double *p0 = x + 3 * a;
+        const double *p1 = x + 3 * b;
+        const double *p2 = x + 3 * c;
+        const double e01x = p1[0] - p0[0], e01y = p1[1] - p0[1];
+        const double e12x = p2[0] - p1[0], e12y = p2[1] - p1[1];
+        const double e20x = p0[0] - p2[0], e20y = p0[1] - p2[1];
+        det = e01x * (p2[1] - p0[1]) - e01y * (p2[0] - p0[0]);
+        const double l0_2 = e01x * e01x + e01y * e01y;
+        const double l1_2 = e12x * e12x + e12y * e12y;
+        const double l2_2 = e20x * e20x + e20y * e20y;
+        const double denom = l0_2 + l1_2 + l2_2;
+        if (!std::isfinite(det) || !std::isfinite(denom) || !(denom > 0.0))
+        {
+            q = 0.0;
+            return false;
+        }
+        q = kTwoSqrt3 * det / denom;
+        if (!std::isfinite(q))
+            return false;
+        if (gamma && det > 0.0)
+        {
+            const double l0 = std::sqrt(l0_2), l1 = std::sqrt(l1_2), l2 = std::sqrt(l2_2);
+            const double area = 0.5 * det;
+            *gamma = (l0 * l1 * l2 * (l0 + l1 + l2)) / (16.0 * area * area);
+        }
+        return true;
+    }
 
     class RegularizedMeanRatio : public ElementQM
     {
@@ -187,134 +220,99 @@ namespace
         return text.str();
     }
 
-    // Buffer checks only. Element quality and orientation belong to Mesquite.
-    bool valid_buffers(int64_t nv, const double *x, int64_t ne, const int64_t *tri)
+    // Single-pass C++ mesh check for connectivity/finiteness/planarity.
+    bool valid_vertices_and_plane(int64_t nv, const double *x)
     {
-        if (!x || !tri || nv <= 0 || ne <= 0)
+        if (!x || nv <= 0)
             return false;
-        for (int64_t i = 0; i < 3 * nv; ++i)
-            if (!std::isfinite(x[i]))
-                return false;
+        const double plane_z = x[2];
         for (int64_t i = 0; i < nv; ++i)
-            if (x[3 * i + 2] != x[2])
+        {
+            if (!std::isfinite(x[3 * i]) || !std::isfinite(x[3 * i + 1]) || !std::isfinite(x[3 * i + 2]) || x[3 * i + 2] != plane_z)
                 return false;
-        for (int64_t i = 0; i < 3 * ne; ++i)
-            if (tri[i] < 0 || tri[i] >= nv)
-                return false;
-        return true;
-    }
-
-    bool assess(ArrayMesh &mesh, MeshDomainAssoc &assoc, double &mean, double &minimum,
-                std::string &message, double *values = nullptr)
-    {
-        IdealWeightMeanRatio metric;
-        // Include ALL elements, including those whose vertices are all fixed.
-        const char *tag_name = values ? "fsi2_mean_ratio" : nullptr;
-        QualityAssessor assessor(&metric, 0, 0.0, false, tag_name, false);
-        MsqError err;
-        assessor.loop_over_mesh(&assoc, nullptr, err);
-        if (err)
-        {
-            message = error_text(err);
-            return false;
-        }
-        int inverted = 0, samples = 0;
-        const bool counted = assessor.get_inverted_element_count(inverted, samples, err);
-        const QualityAssessor::Assessor *stats = assessor.get_results(&metric);
-        if (err)
-        {
-            message = error_text(err);
-            return false;
-        }
-        if (!counted || !stats || inverted || stats->get_invalid_element_count() || assessor.invalid_elements())
-        {
-            message = "Mesquite QualityAssessor: inverted/degenerate elements or invalid mean-ratio values";
-            return false;
-        }
-        mean = stats->get_average();
-        minimum = stats->get_minimum();
-        if (!std::isfinite(mean) || !std::isfinite(minimum))
-        {
-            message = "Mesquite returned nonfinite quality statistics";
-            return false;
-        }
-        if (values)
-        {
-            std::vector<Mesh::ElementHandle> elements;
-            mesh.get_all_elements(elements, err);
-            TagHandle tag = mesh.tag_get(tag_name, err);
-            // ArrayMesh native element handles are the input connectivity row indices.
-            if (!err)
-                mesh.tag_get_element_data(tag, elements.size(), elements.data(), values, err);
-            if (err)
-            {
-                message = error_text(err);
-                return false;
-            }
         }
         return true;
     }
 }
 
 extern "C" int mesquite_measure(int64_t nv, double *x, int64_t ne, const int64_t *tri,
-                                double *values, double *mean, double *minimum, double *min_j, char *error, uint64_t error_size)
+                                double *values, double *mean, double *minimum, double *min_j, double *max_gamma,
+                                char *error, uint64_t error_size)
 {
     if (!error || !error_size)
         return 3;
     error[0] = 0;
-    auto fail = [&](const std::string &message)
+    auto fail = [&](int code, const std::string &message)
     {
         std::snprintf(error, error_size, "%s", message.c_str());
-        return 3;
+        return code;
     };
-    if (!values || !mean || !minimum || !valid_buffers(nv, x, ne, tri))
-        return fail("Invalid/nonfinite/nonplanar buffers or out-of-range connectivity");
-    try
+    if (!tri || ne <= 0 || !valid_vertices_and_plane(nv, x) || (values && (!mean || !minimum)))
+        return fail(3, "Invalid/nonfinite/nonplanar buffers or empty connectivity");
+
+    // Single pass computes min_J, mean_q, min_q, optional per-element q, and optional max_gamma.
+    double local_min_j = std::numeric_limits<double>::infinity();
+    double local_min_q = std::numeric_limits<double>::infinity();
+    double local_sum_q = 0.0;
+    double local_max_gamma = 0.0;
+    const bool need_q = (mean != nullptr || minimum != nullptr || values != nullptr);
+
+    for (int64_t e = 0; e < ne; ++e)
     {
-        std::vector<unsigned long> connectivity(tri, tri + 3 * ne);
-        std::vector<int> fixed(nv, 1);
-        ArrayMesh mesh(3, nv, x, fixed.data(), ne, TRIANGLE, connectivity.data());
-        PlanarDomain plane(PlanarDomain::XY, x[2]);
-        MeshDomainAssoc assoc(&mesh, &plane);
-        std::string message;
-        if (!assess(mesh, assoc, *mean, *minimum, message, values))
-            return fail(message);
-        if (min_j)
+        const int64_t a = tri[3 * e], b = tri[3 * e + 1], c = tri[3 * e + 2];
+        if (a < 0 || a >= nv || b < 0 || b >= nv || c < 0 || c >= nv)
+            return fail(3, "Out-of-range triangle connectivity");
+        if (!need_q && !max_gamma)
         {
-            MsqError err;
-            PatchData patch;
-            patch.set_mesh(&mesh);
-            patch.set_domain(&plane);
-            patch.fill_global_patch(err);
-            if (err)
-                return fail(error_text(err));
-            *min_j = std::numeric_limits<double>::infinity();
-            for (size_t e = 0; e < patch.num_elements(); ++e)
-            {
-                // Linear XY triangle: det(J) = twice Mesquite's signed area.
-                const double jac = 2 * patch.element_by_index(e).compute_signed_area(patch, err);
-                if (err)
-                    return fail(error_text(err));
-                if (!std::isfinite(jac))
-                    return fail("Nonfinite signed Jacobian");
-                *min_j = std::min(*min_j, jac);
-            }
+            const double *p0 = x + 3 * a, *p1 = x + 3 * b, *p2 = x + 3 * c;
+            const double det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+            if (!std::isfinite(det))
+                return fail(3, "Nonfinite signed Jacobian");
+            local_min_j = std::min(local_min_j, det);
+            continue;
         }
-        return 0;
+        double det = 0.0, q = 0.0, g = 0.0;
+        if (!tri_metrics_xy(x, a, b, c, det, q, max_gamma ? &g : nullptr))
+        {
+            if (!std::isfinite(det))
+                return fail(3, "Nonfinite signed Jacobian");
+            local_min_j = std::min(local_min_j, det);
+            continue;
+        }
+        local_min_j = std::min(local_min_j, det);
+        if (det > 0.0)
+        {
+            local_min_q = std::min(local_min_q, q);
+            local_sum_q += q;
+            if (values)
+                values[e] = q;
+            if (max_gamma)
+                local_max_gamma = std::max(local_max_gamma, g);
+        }
     }
-    catch (const std::exception &e)
+
+    if (min_j)
+        *min_j = local_min_j;
+    if (max_gamma)
+        *max_gamma = local_min_j > 0.0 ? local_max_gamma : std::numeric_limits<double>::infinity();
+    if (!(local_min_j > 0.0))
     {
-        return fail(e.what());
+        if (mean)
+            *mean = 0.0;
+        if (minimum)
+            *minimum = 0.0;
+        return fail(5, "Mesh has inverted or degenerate elements (min_J <= 0)");
     }
-    catch (...)
-    {
-        return fail("Unknown Mesquite measurement exception");
-    }
+    if (mean)
+        *mean = local_sum_q / static_cast<double>(ne);
+    if (minimum)
+        *minimum = local_min_q;
+    return 0;
 }
 
 extern "C" int mesquite_smooth(
     int64_t nv, double *x, int64_t ne, const int64_t *tri, const int32_t *boundary,
-    double threshold, int64_t budget, int32_t inner_limit, int32_t outer_limit,
+    int32_t method, double threshold, int64_t budget, int32_t inner_limit, int32_t outer_limit,
     double regularization_delta, double softmin_alpha,
     SmoothingResult *out, char *error, uint64_t error_size)
 {
@@ -328,51 +326,135 @@ extern "C" int mesquite_smooth(
         std::snprintf(error, error_size, "%s", msg.c_str());
         return status;
     };
-    if (!valid_buffers(nv, x, ne, tri) || !boundary || budget < 0 || budget > std::numeric_limits<int32_t>::max() || !std::isfinite(threshold) || threshold < 0 || threshold > 1 || inner_limit < 1 || outer_limit < 1 || !std::isfinite(regularization_delta) || regularization_delta <= 0 || !std::isfinite(softmin_alpha) || softmin_alpha <= 0)
+    const bool invalid_method = (method != 0 && method != 1);
+    const bool invalid_prcg = (method == 0) && (inner_limit < 1 || !std::isfinite(regularization_delta) || regularization_delta <= 0 || !std::isfinite(softmin_alpha) || softmin_alpha <= 0);
+    if (!tri || ne <= 0 || !boundary || !valid_vertices_and_plane(nv, x) || invalid_method || budget < 0 || budget > std::numeric_limits<int32_t>::max() || !std::isfinite(threshold) || threshold < 0 || threshold > 1 || outer_limit < 1 || invalid_prcg)
         return fail(3, "Invalid bridge arguments");
-    std::vector<double> original;
+
+    // 1. Single fast entry pass: validate orientation & collect candidate flags without constructing ArrayMesh/QualityAssessor.
+    std::vector<unsigned char> candidate(static_cast<size_t>(nv), 0);
+    double min_q = std::numeric_limits<double>::infinity();
+    for (int64_t e = 0; e < ne; ++e)
+    {
+        const int64_t a = tri[3 * e], b = tri[3 * e + 1], c = tri[3 * e + 2];
+        if (a < 0 || a >= nv || b < 0 || b >= nv || c < 0 || c >= nv)
+            return fail(3, "Out-of-range triangle connectivity");
+        double det = 0.0, q = 0.0;
+        if (!tri_metrics_xy(x, a, b, c, det, q))
+        {
+            if (!std::isfinite(det))
+                return fail(3, "Nonfinite signed Jacobian");
+            return fail(5, "Input mesh has degenerate zero-length triangle");
+        }
+        if (!(det > 0.0))
+            return fail(5, "Input mesh has inverted or degenerate elements");
+        if (q < min_q)
+            min_q = q;
+        if (q < threshold)
+        {
+            candidate[static_cast<size_t>(a)] = 1;
+            candidate[static_cast<size_t>(b)] = 1;
+            candidate[static_cast<size_t>(c)] = 1;
+        }
+    }
+    if (min_q >= threshold || budget == 0)
+        return 0;
+
+    std::vector<unsigned char> is_free(static_cast<size_t>(nv), 0);
+    std::vector<int64_t> free_ids;
+    for (int64_t i = 0; i < nv && out->selected < budget; ++i)
+    {
+        if (candidate[static_cast<size_t>(i)] && !boundary[i])
+        {
+            is_free[static_cast<size_t>(i)] = 1;
+            free_ids.push_back(i);
+            ++out->selected;
+        }
+    }
+    if (!out->selected)
+        return 0;
+
+    // 2. Build compact active 1-ring submesh containing ONLY triangles incident to free vertices,
+    // preserving both ascending vertex order and element order so Gauss-Seidel ElementOnVertex patches
+    // produce bit-identical results without constructing a full-mesh ArrayMesh.
+    std::vector<unsigned char> in_sub(static_cast<size_t>(nv), 0);
+    std::vector<int64_t> active_tris;
+    for (int64_t e = 0; e < ne; ++e)
+    {
+        const int64_t a = tri[3 * e], b = tri[3 * e + 1], c = tri[3 * e + 2];
+        if (is_free[static_cast<size_t>(a)] || is_free[static_cast<size_t>(b)] || is_free[static_cast<size_t>(c)])
+        {
+            active_tris.push_back(e);
+            in_sub[static_cast<size_t>(a)] = 1;
+            in_sub[static_cast<size_t>(b)] = 1;
+            in_sub[static_cast<size_t>(c)] = 1;
+        }
+    }
+    std::vector<int64_t> sub_to_global;
+    sub_to_global.reserve(active_tris.size() * 2);
+    std::vector<unsigned long> global_to_sub(static_cast<size_t>(nv), 0);
+    for (int64_t i = 0; i < nv; ++i)
+    {
+        if (in_sub[static_cast<size_t>(i)])
+        {
+            global_to_sub[static_cast<size_t>(i)] = static_cast<unsigned long>(sub_to_global.size());
+            sub_to_global.push_back(i);
+        }
+    }
+    const size_t sub_nv = sub_to_global.size();
+    const size_t sub_ne = active_tris.size();
+    std::vector<double> sub_x(3 * sub_nv);
+    std::vector<int> sub_fixed(sub_nv, 1);
+    std::vector<size_t> sub_free_slots;
+    sub_free_slots.reserve(free_ids.size());
+    for (size_t s = 0; s < sub_nv; ++s)
+    {
+        const int64_t g = sub_to_global[s];
+        std::memcpy(&sub_x[3 * s], x + 3 * g, 3 * sizeof(double));
+        if (is_free[static_cast<size_t>(g)])
+        {
+            sub_fixed[s] = 0;
+            sub_free_slots.push_back(s);
+        }
+    }
+    std::vector<unsigned long> sub_conn(3 * sub_ne);
+    for (size_t k = 0; k < sub_ne; ++k)
+    {
+        const int64_t e = active_tris[k];
+        sub_conn[3 * k] = global_to_sub[static_cast<size_t>(tri[3 * e])];
+        sub_conn[3 * k + 1] = global_to_sub[static_cast<size_t>(tri[3 * e + 1])];
+        sub_conn[3 * k + 2] = global_to_sub[static_cast<size_t>(tri[3 * e + 2])];
+    }
+
     try
     {
-        std::vector<double> q(ne);
         const double plane_z = x[2];
-        std::vector<unsigned long> connectivity(tri, tri + 3 * ne);
-        std::vector<int> fixed(nv, 1);
-        ArrayMesh mesh(3, nv, x, fixed.data(), ne, TRIANGLE, connectivity.data());
+        ArrayMesh mesh(3, sub_nv, sub_x.data(), sub_fixed.data(), sub_ne, TRIANGLE, sub_conn.data());
         PlanarDomain plane(PlanarDomain::XY, plane_z);
         MeshDomainAssoc assoc(&mesh, &plane);
-        std::string message;
-        double mean = 0, minimum = 0;
-        if (!assess(mesh, assoc, mean, minimum, message, q.data()))
-            return fail(3, "Input mesh: " + message);
-        // Union of vertices from bad elements; repeated incidences set the same flag.
-        std::vector<unsigned char> candidate(nv, 0);
-        for (int64_t e = 0; e < ne; ++e)
-            if (q[e] < threshold)
-                for (int j = 0; j < 3; ++j)
-                    candidate[tri[3 * e + j]] = 1;
-        // Python supplies vertices in ascending real Node ID. Take the first
-        // budget free candidates in that order; every other vertex stays fixed.
-        for (int64_t i = 0; i < nv && out->selected < budget; ++i)
-            if (candidate[i] && !boundary[i])
-            {
-                fixed[i] = 0;
-                ++out->selected;
-            }
-        if (!out->selected)
-            return 0;
-        original.assign(x, x + 3 * nv);
         MsqError err;
         RegularizedMeanRatio metric(regularization_delta);
         SoftMinObjective objective(&metric, softmin_alpha);
-        ConjugateGradient optimizer(&objective);
-        optimizer.use_element_on_vertex_patch();
+        ConjugateGradient prcg_optimizer(&objective);
+        SmartLaplacianSmoother smart_laplacian;
         TerminationCriterion inner, outer;
-        inner.add_iteration_limit(inner_limit);
         outer.add_iteration_limit(outer_limit);
-        optimizer.set_inner_termination_criterion(&inner);
-        optimizer.set_outer_termination_criterion(&outer);
+        VertexMover *optimizer = nullptr;
+        if (method == 0)
+        {
+            prcg_optimizer.use_element_on_vertex_patch();
+            inner.add_iteration_limit(inner_limit);
+            optimizer = &prcg_optimizer;
+        }
+        else
+        {
+            inner.add_iteration_limit(1);
+            optimizer = &smart_laplacian;
+        }
+        optimizer->set_inner_termination_criterion(&inner);
+        optimizer->set_outer_termination_criterion(&outer);
         InstructionQueue queue;
-        queue.set_master_quality_improver(&optimizer, err);
+        queue.set_master_quality_improver(optimizer, err);
         if (err)
             return fail(2, error_text(err));
         const auto start = std::chrono::steady_clock::now();
@@ -387,42 +469,51 @@ extern "C" int mesquite_smooth(
             throw;
         }
         out->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+        // 3. Validate ONLY the compact submesh before writing changed free vertices back to x.
         std::string rejection;
         if (err)
             rejection = error_text(err);
-        if (rejection.empty() && !std::all_of(x, x + 3 * nv, [](double v)
-                                              { return std::isfinite(v); }))
-            rejection = "Optimized coordinates are nonfinite";
-        for (int64_t i = 0; i < nv && rejection.empty(); ++i)
+        for (size_t s : sub_free_slots)
         {
-            if (fixed[i] && std::memcmp(x + 3 * i, original.data() + 3 * i, 3 * sizeof(double)))
-                rejection = "Mesquite moved a fixed/nonselected vertex";
-            if (x[3 * i + 2] != plane_z)
+            if (!std::isfinite(sub_x[3 * s]) || !std::isfinite(sub_x[3 * s + 1]) || !std::isfinite(sub_x[3 * s + 2]))
+            {
+                rejection = "Optimized coordinates are nonfinite";
+                break;
+            }
+            if (sub_x[3 * s + 2] != plane_z)
+            {
                 rejection = "Mesquite moved a vertex out of the XY plane";
+                break;
+            }
         }
-        if (rejection.empty())
-            assess(mesh, assoc, mean, minimum, rejection);
-        if (!rejection.empty())
+        for (size_t k = 0; k < sub_ne && rejection.empty(); ++k)
         {
-            std::copy(original.begin(), original.end(), x);
-            return fail(2, rejection);
+            double det = 0.0, q = 0.0;
+            if (!tri_metrics_xy(sub_x.data(), static_cast<int64_t>(sub_conn[3 * k]), static_cast<int64_t>(sub_conn[3 * k + 1]), static_cast<int64_t>(sub_conn[3 * k + 2]), det, q) || !(det > 0.0))
+                rejection = "Post-smoothing local triangle inverted or degenerate";
         }
-        for (int64_t i = 0; i < nv; ++i)
-            if (std::memcmp(x + 3 * i, original.data() + 3 * i, 3 * sizeof(double)))
+        if (!rejection.empty())
+            return fail(2, rejection);
+
+        for (size_t s : sub_free_slots)
+        {
+            const int64_t g = sub_to_global[s];
+            if (std::memcmp(&sub_x[3 * s], x + 3 * g, 3 * sizeof(double)))
+            {
+                std::memcpy(x + 3 * g, &sub_x[3 * s], 3 * sizeof(double));
                 ++out->moved;
+            }
+        }
         out->status = 1;
         return 1;
     }
     catch (const std::exception &e)
     {
-        if (!original.empty())
-            std::copy(original.begin(), original.end(), x);
         return fail(4, e.what());
     }
     catch (...)
     {
-        if (!original.empty())
-            std::copy(original.begin(), original.end(), x);
         return fail(4, "Unknown native exception");
     }
 }

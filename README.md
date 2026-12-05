@@ -64,33 +64,35 @@ cmake -S Smoothing/optimization -B Smoothing/optimization/build-mesquite \
 cmake --build Smoothing/optimization/build-mesquite -j4
 ```
 
-3. Run the four formal FSI2 cases (20 s each, single-thread default), from the repository root:
+3. Run any benchmark directly with standard Kratos `MainKratos.py`, or run the full comparison suites (`similarity`, `laplacian`, `laplacian_smart`, `laplacian_prcg`, `laplacian_vasonet`):
 
 ```bash
-bash job.sh
-sbatch job.sh
-# Optional: different environment, thread count, duration and output directory.
-CONDA_ENV=pinn OMP_NUM_THREADS=1 bash job.sh 0.05 Smoothing/data/new_smoke
+# Single case (inside any case directory: FSI2, falling_disc, or DKT)
+cd Smoothing/FSI2 && python MainKratos.py
+
+# Full Turek-Hron FSI2 suite (20 s each, single-thread default)
+bash Smoothing/FSI2/run_suite.sh
+sbatch Smoothing/FSI2/run_suite.sh
+# Optional: custom environment, thread count, duration, and output directory
+CONDA_ENV=fsi OMP_NUM_THREADS=1 bash Smoothing/FSI2/run_suite.sh 0.05 Smoothing/data/new_smoke
 ```
 
-### DKT and falling disc benchmarks
+### Falling disc and DKT benchmarks
 
-Both benchmarks use a fluid density of 1000 kg/m³ and support two solid-to-fluid density ratios.
+Both benchmarks read pre-generated static `.mdpa` meshes (`mesh1`, `mesh2`, `mesh3`) and material properties from `FluidMaterials.json` and `StructuralMaterials.json` via standard `ProjectParameters.json` + `MainKratos.py`.
 
-| $\rho_s/\rho_f$ | DKT `--setting` | Falling disc `--setting` |
+| $\rho_s/\rho_f$ | DKT `SETTINGS` | Falling disc `SETTINGS` |
 | --- | --- | --- |
 | 1.25 | `rho1250` (Setting 2) | `rho1250_nu01` (Case A) |
 | 1.50 | `rho1500` (Setting 1) | `rho1500_nu001` (Case B) |
 
-| `--mesh` | $h_{\min}$ (m) | $h_{\max}$ (m) |
+| `MESHES` | $h_{\min}$ (m) | $h_{\max}$ (m) |
 | --- | ---: | ---: |
 | `mesh1` | 5.208 × 10⁻⁵ | 5.00 × 10⁻⁴ |
 | `mesh2` | 3.906 × 10⁻⁵ | 3.75 × 10⁻⁴ |
 | `mesh3` | 2.604 × 10⁻⁵ | 2.50 × 10⁻⁴ |
 
-Each suite runs 24 cases by default (two physical settings, three meshes, and four mesh-motion and smoothing configurations). Set `PYTHON` to the interpreter for the installed solver environment when running outside the default environment.
-
 ```bash
-PYTHON=python bash Smoothing/DKT/run_dkt_suite.sh
-PYTHON=python bash Smoothing/case2-falling_disc/run_falling_disc_suite.sh
+PYTHON=python bash Smoothing/falling_disc/run_suite.sh
+PYTHON=python bash Smoothing/DKT/run_suite.sh
 ```

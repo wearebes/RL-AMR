@@ -18,14 +18,14 @@
 
 extern "C" {
 struct SmoothingResult {
-    int32_t status;  // 0 skipped, 1 accepted, 2 rejected, 3 invalid input, 4 exception
+    int32_t status;  // 0 skipped, 1 accepted, 2 rejected, 3 invalid args, 4 exception, 5 inverted input mesh
     int32_t called;
     int32_t selected;
     int32_t moved;
     double seconds;
 };
 
-int vasonet_smoothing_abi() { return 1; }
+int vasonet_smoothing_abi() { return 2; }
 }
 
 namespace {
@@ -103,7 +103,7 @@ struct VASONetWeights {
     }
 };
 
-inline void linear_relu(int rows, int cols, const double* W, const double* b, const double* x, double* y) {
+inline void linear_relu(int rows, int cols, const double* __restrict W, const double* __restrict b, const double* __restrict x, double* __restrict y) {
 #ifdef __APPLE__
     std::memcpy(y, b, static_cast<size_t>(rows) * sizeof(double));
     cblas_dgemv(CblasRowMajor, CblasNoTrans, rows, cols, 1.0, W, cols, x, 1, 1.0, y, 1);
@@ -112,7 +112,7 @@ inline void linear_relu(int rows, int cols, const double* W, const double* b, co
     }
 #else
     for (int i = 0; i < rows; ++i) {
-        const double* wi = W + static_cast<size_t>(i) * static_cast<size_t>(cols);
+        const double* __restrict wi = W + static_cast<size_t>(i) * static_cast<size_t>(cols);
         double acc = b[i];
         for (int j = 0; j < cols; ++j) {
             acc += wi[j] * x[j];
@@ -122,13 +122,13 @@ inline void linear_relu(int rows, int cols, const double* W, const double* b, co
 #endif
 }
 
-inline void linear_plain(int rows, int cols, const double* W, const double* b, const double* x, double* y) {
+inline void linear_plain(int rows, int cols, const double* __restrict W, const double* __restrict b, const double* __restrict x, double* __restrict y) {
 #ifdef __APPLE__
     std::memcpy(y, b, static_cast<size_t>(rows) * sizeof(double));
     cblas_dgemv(CblasRowMajor, CblasNoTrans, rows, cols, 1.0, W, cols, x, 1, 1.0, y, 1);
 #else
     for (int i = 0; i < rows; ++i) {
-        const double* wi = W + static_cast<size_t>(i) * static_cast<size_t>(cols);
+        const double* __restrict wi = W + static_cast<size_t>(i) * static_cast<size_t>(cols);
         double acc = b[i];
         for (int j = 0; j < cols; ++j) {
             acc += wi[j] * x[j];
@@ -307,8 +307,11 @@ extern "C" int vasonet_smooth(
         const int64_t c = triangles[3 * e + 2];
         double det = 0.0, q = 0.0;
         tri_quality_xy(coordinates, a, b, c, det, q);
-        if (!std::isfinite(det) || !std::isfinite(q) || !(det > 0.0)) {
-            return finish(3, "Non-positive Jacobian or invalid coordinates");
+        if (!std::isfinite(det) || !std::isfinite(q)) {
+            return finish(3, "Nonfinite coordinates or quality");
+        }
+        if (!(det > 0.0)) {
+            return finish(5, "Input mesh has non-positive Jacobian");
         }
         if (q < min_q) min_q = q;
         if (q < threshold) {
@@ -411,14 +414,7 @@ extern "C" int vasonet_smooth(
     out->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - opt_started).count();
 
     if (out->moved > 0) {
-        for (int64_t e = 0; e < ne; ++e) {
-            double det = 0.0, q = 0.0;
-            tri_quality_xy(work, triangles[3 * e], triangles[3 * e + 1], triangles[3 * e + 2], det, q);
-            if (!std::isfinite(det) || !std::isfinite(q) || !(det > 0.0)) {
-                out->moved = 0;
-                return finish(2, "Post-smoothing validation failed");
-            }
-        }
+        // Every accepted vertex update already verified det > 0 and finite quality on its 1-ring incident triangles.
         std::memcpy(coordinates, work, static_cast<size_t>(3 * nv) * sizeof(double));
         return finish(1);
     }

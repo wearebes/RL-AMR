@@ -1,16 +1,3 @@
-"""Shared multi-disc ALE mesh utilities."""
-from .ale_ops import (
-    AppendVtuFluidStage,
-    MeshOperations,
-    extract_unique_edges,
-    generate_discs_mdpa,
-    triangle_metrics,
-)
+from .rigid_fsi_analysis import RigidFsiAnalysis, generate_discs_mdpa
 
-__all__ = [
-    "AppendVtuFluidStage",
-    "MeshOperations",
-    "extract_unique_edges",
-    "generate_discs_mdpa",
-    "triangle_metrics",
-]
+__all__ = ["RigidFsiAnalysis", "generate_discs_mdpa"]
