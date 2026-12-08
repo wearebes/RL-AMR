@@ -1,0 +1,229 @@
+{
+    "analysis_stage": "Common.rigid_fsi_analysis",
+    "problem_data": {
+        "problem_name": "falling_disc",
+        "parallel_type": "OpenMP",
+        "echo_level": 0,
+        "start_time": 0.0,
+        "end_time": 0.80
+    },
+    "solver_settings": {
+        "structure_solver_settings": {
+            "material_import_settings": {
+                "materials_filename": "StructuralMaterials.json"
+            },
+            "time_integration_parameters": {
+                "rho_inf": 0.5
+            },
+            "bodies": [
+                {
+                    "sub_model_part_name": "NoSlip2D_Disc"
+                }
+            ],
+            "repulsion_settings": {
+                "enable": false
+            }
+        },
+        "fluid_solver_settings": {
+            "model_part_name": "FluidModelPart",
+            "domain_size": 2,
+            "solver_type": "Monolithic",
+            "model_import_settings": {
+                "input_type": "mdpa",
+                "input_filename": "falling_disc_mesh1"
+            },
+            "material_import_settings": {
+                "materials_filename": "FluidMaterials.json"
+            },
+            "echo_level": 0,
+            "compute_reactions": true,
+            "maximum_iterations": 10,
+            "relative_velocity_tolerance": 1e-06,
+            "absolute_velocity_tolerance": 1e-09,
+            "relative_pressure_tolerance": 1e-06,
+            "absolute_pressure_tolerance": 1e-09,
+            "volume_model_part_name": "Parts_Fluid",
+            "skin_parts": [
+                "NoSlip2D_OuterWalls",
+                "NoSlip2D_Disc"
+            ],
+            "no_skin_parts": [
+                "PressurePin_TopCorner",
+                "ALEMeshDisplacementBC2D_OuterWalls",
+                "ALEMeshDisplacementBC2D_Disc"
+            ],
+            "time_stepping": {
+                "automatic_time_step": false,
+                "time_step": 0.001
+            },
+            "formulation": {
+                "element_type": "vms",
+                "use_orthogonal_subscales": false,
+                "dynamic_tau": 1.0
+            }
+        },
+        "mesh_solver_settings": {
+            "echo_level": 0,
+            "domain_size": 2,
+            "model_part_name": "FluidModelPart",
+            "solver_type": "structural_similarity",
+            "calculate_mesh_velocity": true,
+            "poisson_ratio": 0.3
+        },
+        "coupling_settings": {
+            "nl_tol": 1e-09,
+            "nl_max_it": 30,
+            "stop_min_bottom_gap": 0.00125,
+            "coupling_strategy_settings": {
+                "solver_type": "Relaxation",
+                "w_0": 0.25
+            }
+        },
+        "remeshing_settings": {
+            "enable_remesh": true,
+            "quality_only": false,
+            "enable_flow_refinement": true,
+            "radius_ratio_max": 3.0,
+            "size_ratio_alpha": 1.5,
+            "grad_u_hmin": 100.0,
+            "gap_cells_N_D": 3,
+            "gradation_value": 1.25,
+            "hausdorff_value": 1e-05,
+            "echo_level": 0
+        }
+    },
+    "processes": {
+        "fluid_initial_conditions_process_list": [],
+        "fluid_boundary_conditions_process_list": [
+            {
+                "python_module": "apply_noslip_process",
+                "kratos_module": "KratosMultiphysics.FluidDynamicsApplication",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.NoSlip2D_OuterWalls"
+                }
+            },
+            {
+                "python_module": "apply_noslip_process",
+                "kratos_module": "KratosMultiphysics.FluidDynamicsApplication",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.NoSlip2D_Disc"
+                }
+            },
+            {
+                "python_module": "assign_scalar_variable_process",
+                "kratos_module": "KratosMultiphysics",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.PressurePin_TopCorner",
+                    "variable_name": "PRESSURE",
+                    "constrained": true,
+                    "value": 0.0,
+                    "interval": [
+                        0.0,
+                        "End"
+                    ]
+                }
+            },
+            {
+                "python_module": "assign_vector_variable_process",
+                "kratos_module": "KratosMultiphysics",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.ALEMeshDisplacementBC2D_OuterWalls",
+                    "variable_name": "MESH_DISPLACEMENT",
+                    "constrained": [
+                        true,
+                        true,
+                        true
+                    ],
+                    "value": [
+                        0.0,
+                        0.0,
+                        0.0
+                    ],
+                    "interval": [
+                        0.0,
+                        "End"
+                    ]
+                }
+            },
+            {
+                "python_module": "assign_vector_variable_process",
+                "kratos_module": "KratosMultiphysics",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.ALEMeshDisplacementBC2D_Disc",
+                    "variable_name": "MESH_DISPLACEMENT",
+                    "constrained": [
+                        true,
+                        true,
+                        true
+                    ],
+                    "value": [
+                        0.0,
+                        0.0,
+                        0.0
+                    ],
+                    "interval": [
+                        0.0,
+                        "End"
+                    ]
+                }
+            }
+        ],
+        "fluid_gravity": [
+            {
+                "python_module": "assign_vector_by_direction_process",
+                "kratos_module": "KratosMultiphysics",
+                "process_name": "AssignVectorByDirectionProcess",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.Parts_Fluid",
+                    "variable_name": "BODY_FORCE",
+                    "modulus": 9.81,
+                    "constrained": false,
+                    "direction": [
+                        0.0,
+                        -1.0,
+                        0.0
+                    ]
+                }
+            }
+        ],
+        "fluid_auxiliar_process_list": []
+    },
+    "output_processes": {
+        "vtk_output": [
+            {
+                "python_module": "vtk_output_process",
+                "kratos_module": "KratosMultiphysics",
+                "process_name": "VtkOutputProcess",
+                "Parameters": {
+                    "model_part_name": "FluidModelPart.fluid_computational_model_part",
+                    "output_control_type": "time",
+                    "output_interval": 0.01,
+                    "file_format": "binary",
+                    "output_path": "vtk_fluid",
+                    "write_deformed_configuration": true,
+                    "write_ids": true,
+                    "nodal_solution_step_data_variables": [
+                        "VELOCITY",
+                        "PRESSURE",
+                        "MESH_DISPLACEMENT",
+                        "REACTION"
+                    ]
+                }
+            }
+        ]
+    },
+    "smoothing_settings": {
+        "enable": true,
+        "method": "prcg",
+        "scheme": "gauss_seidel",
+        "device": "cpu",
+        "precision": "fp64",
+        "num_threads": 0,
+        "quality_threshold": 0.5,
+        "budget": 0,
+        "inner": 10,
+        "outer": 10,
+        "delta": 1e-10,
+        "alpha": 50.0
+    }
+}

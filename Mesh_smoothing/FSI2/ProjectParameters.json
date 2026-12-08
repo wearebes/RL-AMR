@@ -196,75 +196,50 @@
         "structure_loads_process_list"           : []
     },
     "output_processes" : {
-        "gid_output" : [{
-            "python_module" : "gid_output_process",
+        "vtk_output" : [{
+            "python_module" : "vtk_output_process",
             "kratos_module" : "KratosMultiphysics",
-            "process_name"  : "GiDOutputProcess",
-            "help"          : "This process writes postprocessing files for GiD",
+            "process_name"  : "VtkOutputProcess",
             "Parameters"    : {
-                "model_part_name"        : "Structure",
-                "output_name"            : "fsi_turek_FSI2_structure",
-                "postprocess_parameters" : {
-                    "result_file_configuration" : {
-                        "gidpost_flags"       : {
-                            "GiDPostMode"           : "GiD_PostBinary",
-                            "WriteDeformedMeshFlag" : "WriteDeformed",
-                            "WriteConditionsFlag"   : "WriteConditions",
-                            "MultiFileFlag"         : "SingleFile"
-                        },
-                        "file_label"          : "step",
-                        "output_control_type" : "time",
-                        "output_interval"     : 0.01,
-                        "body_output"         : true,
-                        "node_output"         : false,
-                        "skin_output"         : false,
-                        "plane_output"        : [],
-                        "nodal_results"       : ["DISPLACEMENT","REACTION","VELOCITY","ACCELERATION"],
-                        "gauss_point_results" : ["VON_MISES_STRESS"]
-                    },
-                    "point_data_configuration"  : []
-                }
+                "model_part_name"                     : "Structure",
+                "output_control_type"                 : "time",
+                "output_interval"                     : 0.01,
+                "file_format"                         : "binary",
+                "output_path"                         : "vtk_structure",
+                "write_deformed_configuration"        : true,
+                "write_ids"                           : true,
+                "nodal_solution_step_data_variables" : ["DISPLACEMENT", "REACTION", "VELOCITY", "ACCELERATION"],
+                "gauss_point_variables_in_elements"   : ["VON_MISES_STRESS"]
             }
         },{
-            "python_module" : "gid_output_process",
+            "python_module" : "vtk_output_process",
             "kratos_module" : "KratosMultiphysics",
-            "process_name"  : "GiDOutputProcess",
-            "help"          : "This process writes postprocessing files for GiD",
+            "process_name"  : "VtkOutputProcess",
             "Parameters"    : {
-                "model_part_name"        : "FluidModelPart.fluid_computational_model_part",
-                "output_name"            : "fsi_turek_FSI2_fluid",
-                "postprocess_parameters" : {
-                    "result_file_configuration" : {
-                        "gidpost_flags"       : {
-                            "GiDPostMode"           : "GiD_PostBinary",
-                            "WriteDeformedMeshFlag" : "WriteDeformed",
-                            "WriteConditionsFlag"   : "WriteConditions",
-                            "MultiFileFlag"         : "SingleFile"
-                        },
-                        "file_label"          : "time",
-                        "output_control_type" : "time",
-                        "output_interval"     : 0.01,
-                        "body_output"         : true,
-                        "node_output"         : false,
-                        "skin_output"         : false,
-                        "plane_output"        : [],
-                        "nodal_results"       : ["VELOCITY","PRESSURE","MESH_DISPLACEMENT"],
-                        "gauss_point_results" : []
-                    },
-                    "point_data_configuration"  : []
-                }
+                "model_part_name"                     : "FluidModelPart.fluid_computational_model_part",
+                "output_control_type"                 : "time",
+                "output_interval"                     : 0.01,
+                "file_format"                         : "binary",
+                "output_path"                         : "vtk_fluid",
+                "write_deformed_configuration"        : true,
+                "write_ids"                           : true,
+                "nodal_solution_step_data_variables" : ["VELOCITY", "PRESSURE", "MESH_DISPLACEMENT"]
             }
         }]
     },
     "smoothing_settings" : {
         "enable"            : true,
         "method"            : "prcg",
+        "scheme"            : "gauss_seidel",
+        "device"            : "cpu",
+        "precision"         : "fp64",
+        "num_threads"       : 0,
         "quality_threshold" : 0.5,
         "budget"            : 0,
         "inner"             : 10,
         "outer"             : 10,
         "delta"             : 1e-10,
         "alpha"             : 50.0,
-        "weights_path"      : "../../Smoothing/data/model/MLP_tri.bin"
+        "weights_path"      : "../../Smoothing/data/model/MLP_tri.pt"
     }
 }

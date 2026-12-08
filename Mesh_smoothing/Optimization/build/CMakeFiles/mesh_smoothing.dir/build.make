@@ -69,80 +69,34 @@ include CMakeFiles/mesh_smoothing.dir/progress.make
 # Include the compile flags for this target's objects.
 include CMakeFiles/mesh_smoothing.dir/flags.make
 
-CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o: CMakeFiles/mesh_smoothing.dir/flags.make
-CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o: /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smoothing.cpp
-CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o: CMakeFiles/mesh_smoothing.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o -MF CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o.d -o CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o -c /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smoothing.cpp
+CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o: CMakeFiles/mesh_smoothing.dir/flags.make
+CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o: /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/mesquite.cpp
+CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o: CMakeFiles/mesh_smoothing.dir/compiler_depend.ts
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o -MF CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o.d -o CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o -c /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/mesquite.cpp
 
-CMakeFiles/mesh_smoothing.dir/smoothing.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/mesh_smoothing.dir/smoothing.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smoothing.cpp > CMakeFiles/mesh_smoothing.dir/smoothing.cpp.i
+CMakeFiles/mesh_smoothing.dir/mesquite.cpp.i: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/mesh_smoothing.dir/mesquite.cpp.i"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/mesquite.cpp > CMakeFiles/mesh_smoothing.dir/mesquite.cpp.i
 
-CMakeFiles/mesh_smoothing.dir/smoothing.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/mesh_smoothing.dir/smoothing.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smoothing.cpp -o CMakeFiles/mesh_smoothing.dir/smoothing.cpp.s
-
-CMakeFiles/mesh_smoothing.dir/prcg.cpp.o: CMakeFiles/mesh_smoothing.dir/flags.make
-CMakeFiles/mesh_smoothing.dir/prcg.cpp.o: /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/prcg.cpp
-CMakeFiles/mesh_smoothing.dir/prcg.cpp.o: CMakeFiles/mesh_smoothing.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_2) "Building CXX object CMakeFiles/mesh_smoothing.dir/prcg.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/mesh_smoothing.dir/prcg.cpp.o -MF CMakeFiles/mesh_smoothing.dir/prcg.cpp.o.d -o CMakeFiles/mesh_smoothing.dir/prcg.cpp.o -c /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/prcg.cpp
-
-CMakeFiles/mesh_smoothing.dir/prcg.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/mesh_smoothing.dir/prcg.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/prcg.cpp > CMakeFiles/mesh_smoothing.dir/prcg.cpp.i
-
-CMakeFiles/mesh_smoothing.dir/prcg.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/mesh_smoothing.dir/prcg.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/prcg.cpp -o CMakeFiles/mesh_smoothing.dir/prcg.cpp.s
-
-CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o: CMakeFiles/mesh_smoothing.dir/flags.make
-CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o: /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smart_laplacian.cpp
-CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o: CMakeFiles/mesh_smoothing.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_3) "Building CXX object CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o -MF CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o.d -o CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o -c /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smart_laplacian.cpp
-
-CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smart_laplacian.cpp > CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.i
-
-CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/smart_laplacian.cpp -o CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.s
-
-CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o: CMakeFiles/mesh_smoothing.dir/flags.make
-CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o: /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/vasonet_model.cpp
-CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o: CMakeFiles/mesh_smoothing.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_4) "Building CXX object CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o -MF CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o.d -o CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o -c /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/vasonet_model.cpp
-
-CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/vasonet_model.cpp > CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.i
-
-CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/vasonet_model.cpp -o CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.s
+CMakeFiles/mesh_smoothing.dir/mesquite.cpp.s: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/mesh_smoothing.dir/mesquite.cpp.s"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/mesquite.cpp -o CMakeFiles/mesh_smoothing.dir/mesquite.cpp.s
 
 # Object files for target mesh_smoothing
 mesh_smoothing_OBJECTS = \
-"CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o" \
-"CMakeFiles/mesh_smoothing.dir/prcg.cpp.o" \
-"CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o" \
-"CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o"
+"CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o"
 
 # External object files for target mesh_smoothing
 mesh_smoothing_EXTERNAL_OBJECTS =
 
-libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o
-libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/prcg.cpp.o
-libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o
-libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o
+libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o
 libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/build.make
 libmesh_smoothing.so: /home/yjc/.local/mesquite/2.3.0/lib/libmesquite.a
+libmesh_smoothing.so: /usr/lib/gcc/x86_64-linux-gnu/13/libgomp.so
+libmesh_smoothing.so: /usr/lib/x86_64-linux-gnu/libpthread.a
 libmesh_smoothing.so: CMakeFiles/mesh_smoothing.dir/link.txt
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --bold --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_5) "Linking CXX shared library libmesh_smoothing.so"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --bold --progress-dir=/mnt/e/Research/RL-AMR/Mesh_smoothing/Optimization/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_2) "Linking CXX shared library libmesh_smoothing.so"
 	$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/mesh_smoothing.dir/link.txt --verbose=$(VERBOSE)
 
 # Rule to build all files generated by this target.

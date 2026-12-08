@@ -25,3 +25,9 @@ Splits: train=232,542, val=12,000, test=6,000
 023/300 | Train 0.00092819 | Val 0.00391837
 024/300 | Train 0.00088939 | Val 0.00389444
 025/300 | Train 0.00085502 | Val 0.00391364
+026/300 | Train 0.00082629 | Val 0.00400684
+027/300 | Train 0.00079833 | Val 0.00397684
+028/300 | Train 0.00077512 | Val 0.00402690
+Early stopping at epoch 28
+Best epoch 8 | Train 0.00237178 | Val 0.00353855 | Test 0.00371526 | Time 543.40s
+Saved best FP32 weights to E:\Research\RL-AMR\Smoothing\data\model\CNN_tri.pt

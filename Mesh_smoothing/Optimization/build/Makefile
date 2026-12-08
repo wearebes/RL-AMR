@@ -129,101 +129,29 @@ mesh_smoothing/fast:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/build
 .PHONY : mesh_smoothing/fast
 
-prcg.o: prcg.cpp.o
-.PHONY : prcg.o
+mesquite.o: mesquite.cpp.o
+.PHONY : mesquite.o
 
 # target to build an object file
-prcg.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/prcg.cpp.o
-.PHONY : prcg.cpp.o
+mesquite.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/mesquite.cpp.o
+.PHONY : mesquite.cpp.o
 
-prcg.i: prcg.cpp.i
-.PHONY : prcg.i
-
-# target to preprocess a source file
-prcg.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/prcg.cpp.i
-.PHONY : prcg.cpp.i
-
-prcg.s: prcg.cpp.s
-.PHONY : prcg.s
-
-# target to generate assembly for a file
-prcg.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/prcg.cpp.s
-.PHONY : prcg.cpp.s
-
-smart_laplacian.o: smart_laplacian.cpp.o
-.PHONY : smart_laplacian.o
-
-# target to build an object file
-smart_laplacian.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.o
-.PHONY : smart_laplacian.cpp.o
-
-smart_laplacian.i: smart_laplacian.cpp.i
-.PHONY : smart_laplacian.i
+mesquite.i: mesquite.cpp.i
+.PHONY : mesquite.i
 
 # target to preprocess a source file
-smart_laplacian.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.i
-.PHONY : smart_laplacian.cpp.i
+mesquite.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/mesquite.cpp.i
+.PHONY : mesquite.cpp.i
 
-smart_laplacian.s: smart_laplacian.cpp.s
-.PHONY : smart_laplacian.s
-
-# target to generate assembly for a file
-smart_laplacian.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/smart_laplacian.cpp.s
-.PHONY : smart_laplacian.cpp.s
-
-smoothing.o: smoothing.cpp.o
-.PHONY : smoothing.o
-
-# target to build an object file
-smoothing.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/smoothing.cpp.o
-.PHONY : smoothing.cpp.o
-
-smoothing.i: smoothing.cpp.i
-.PHONY : smoothing.i
-
-# target to preprocess a source file
-smoothing.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/smoothing.cpp.i
-.PHONY : smoothing.cpp.i
-
-smoothing.s: smoothing.cpp.s
-.PHONY : smoothing.s
+mesquite.s: mesquite.cpp.s
+.PHONY : mesquite.s
 
 # target to generate assembly for a file
-smoothing.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/smoothing.cpp.s
-.PHONY : smoothing.cpp.s
-
-vasonet_model.o: vasonet_model.cpp.o
-.PHONY : vasonet_model.o
-
-# target to build an object file
-vasonet_model.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.o
-.PHONY : vasonet_model.cpp.o
-
-vasonet_model.i: vasonet_model.cpp.i
-.PHONY : vasonet_model.i
-
-# target to preprocess a source file
-vasonet_model.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.i
-.PHONY : vasonet_model.cpp.i
-
-vasonet_model.s: vasonet_model.cpp.s
-.PHONY : vasonet_model.s
-
-# target to generate assembly for a file
-vasonet_model.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/vasonet_model.cpp.s
-.PHONY : vasonet_model.cpp.s
+mesquite.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/mesh_smoothing.dir/build.make CMakeFiles/mesh_smoothing.dir/mesquite.cpp.s
+.PHONY : mesquite.cpp.s
 
 # Help Target
 help:
@@ -234,18 +162,9 @@ help:
 	@echo "... edit_cache"
 	@echo "... rebuild_cache"
 	@echo "... mesh_smoothing"
-	@echo "... prcg.o"
-	@echo "... prcg.i"
-	@echo "... prcg.s"
-	@echo "... smart_laplacian.o"
-	@echo "... smart_laplacian.i"
-	@echo "... smart_laplacian.s"
-	@echo "... smoothing.o"
-	@echo "... smoothing.i"
-	@echo "... smoothing.s"
-	@echo "... vasonet_model.o"
-	@echo "... vasonet_model.i"
-	@echo "... vasonet_model.s"
+	@echo "... mesquite.o"
+	@echo "... mesquite.i"
+	@echo "... mesquite.s"
 .PHONY : help
 
 

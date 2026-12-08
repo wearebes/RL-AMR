@@ -6,5 +6,5 @@ CXX_DEFINES = -Dmesh_smoothing_EXPORTS
 
 CXX_INCLUDES = -I/home/yjc/.local/mesquite/2.3.0/include
 
-CXX_FLAGS = -fPIC -O3 -DNDEBUG
+CXX_FLAGS = -fPIC -O3 -DNDEBUG -fopenmp
 

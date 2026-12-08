@@ -1,3 +1,0 @@
-/mnt/e/Research/RL-AMR/smoothing/fsi_turek_FSI2/build-mesquite/CMakeFiles/mesquite_smoothing.dir
-/mnt/e/Research/RL-AMR/smoothing/fsi_turek_FSI2/build-mesquite/CMakeFiles/edit_cache.dir
-/mnt/e/Research/RL-AMR/smoothing/fsi_turek_FSI2/build-mesquite/CMakeFiles/rebuild_cache.dir
