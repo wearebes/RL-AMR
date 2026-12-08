@@ -1,9 +1,8 @@
 import torch
 from torch import nn
 
-
+# only for 2D and triangular
 class DualMLP(nn.Module):
-    """Dual-branch MLP (VASONet) for 2D 1-ring patch smoothing."""
     def __init__(self, coordinate_width: int = 18):
         super().__init__()
         self.coordinate_width = coordinate_width

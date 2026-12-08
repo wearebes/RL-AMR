@@ -661,7 +661,7 @@ int run_mesquite_smart_laplacian(int64_t nv, double* x, int64_t ne, const int64_
 extern "C" {
 
 int32_t mesh_smoothing_abi_version() {
-    return 1;
+    return 2;
 }
 
 int32_t mesh_smoothing_has_openmp() {
@@ -670,6 +670,96 @@ int32_t mesh_smoothing_has_openmp() {
 #else
     return 0;
 #endif
+}
+
+// Single-pass C++ quality scan + candidate vertex selection.
+// Writes 0/1 flags to out_is_free (length nv) and selected vertex indices to out_selected (length nv).
+// Returns the number of selected free vertices.
+int64_t mesh_select_candidates(
+    int64_t nv, const double* x,
+    int64_t ne, const int64_t* tri,
+    const uint8_t* fixed,
+    double quality_threshold,
+    int64_t budget,
+    uint8_t* out_is_free,
+    int64_t* out_selected) {
+    if (!x || nv <= 0 || !tri || ne <= 0 || !fixed || !out_is_free || !out_selected) {
+        return 0;
+    }
+
+    std::memset(out_is_free, 0, static_cast<size_t>(nv));
+
+    if (quality_threshold >= 1.0) {
+        int64_t count = 0;
+        for (int64_t v = 0; v < nv; ++v) {
+            if (!fixed[v]) {
+                out_is_free[v] = 1;
+                out_selected[count++] = v;
+                if (budget > 0 && count >= budget) break;
+            }
+        }
+        return count;
+    }
+
+    constexpr double kTwoSqrt3 = 3.4641016151377544;
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t a = tri[3 * e];
+        const int64_t b = tri[3 * e + 1];
+        const int64_t c = tri[3 * e + 2];
+        const double* p0 = x + 3 * a;
+        const double* p1 = x + 3 * b;
+        const double* p2 = x + 3 * c;
+
+        const double e01x = p1[0] - p0[0], e01y = p1[1] - p0[1];
+        const double e12x = p2[0] - p1[0], e12y = p2[1] - p1[1];
+        const double e20x = p0[0] - p2[0], e20y = p0[1] - p2[1];
+
+        const double det = e01x * (p2[1] - p0[1]) - e01y * (p2[0] - p0[0]);
+        const double denom = e01x * e01x + e01y * e01y +
+                             e12x * e12x + e12y * e12y +
+                             e20x * e20x + e20y * e20y;
+        const bool bad = !(det > 0.0) || !(denom > 0.0) ||
+                         !std::isfinite(det) || !std::isfinite(denom) ||
+                         (kTwoSqrt3 * det < quality_threshold * denom);
+        if (bad) {
+            if (!fixed[a]) out_is_free[a] = 1;
+            if (!fixed[b]) out_is_free[b] = 1;
+            if (!fixed[c]) out_is_free[c] = 1;
+        }
+    }
+
+    int64_t count = 0;
+    for (int64_t v = 0; v < nv; ++v) {
+        if (out_is_free[v]) {
+            if (budget > 0 && count >= budget) {
+                out_is_free[v] = 0;
+            } else {
+                out_selected[count++] = v;
+            }
+        }
+    }
+    return count;
+}
+
+// Single-pass C++ inversion check after moving selected vertices.
+// Returns 1 if no previously positive triangle touching any free vertex became non-positive/non-finite.
+int32_t mesh_check_positive(
+    int64_t nv, const double* x_before, const double* x_after,
+    int64_t ne, const int64_t* tri,
+    const uint8_t* is_free) {
+    if (!x_before || !x_after || nv <= 0 || !tri || ne <= 0 || !is_free) {
+        return 0;
+    }
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t a = tri[3 * e];
+        const int64_t b = tri[3 * e + 1];
+        const int64_t c = tri[3 * e + 2];
+        if (!is_free[a] && !is_free[b] && !is_free[c]) continue;
+        if (tri_positive_xy(x_before, a, b, c) && !tri_positive_xy(x_after, a, b, c)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int mesh_smooth(
@@ -701,12 +791,6 @@ int mesh_smooth(
 
     if (scheme == 1 && !mesh_smoothing_has_openmp()) {
         return fail(3, "Traditional Jacobi requires libmesh_smoothing built with OpenMP");
-    }
-
-    for (int64_t k = 0; k < 3 * ne; ++k) {
-        if (tri[k] < 0 || tri[k] >= nv) {
-            return fail(3, "Out-of-range triangle vertex index");
-        }
     }
 
     std::string err_msg;

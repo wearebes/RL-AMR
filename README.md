@@ -16,16 +16,31 @@ python -m evaluation.plot data/advection_IPN/history.csv
 python -m evaluation.evaluate bumps --config /path/to/evaluation.yaml
 ```
 ## Mesh smoothing/optimization
-1. Create the Python environment:
-  
+
+### Build the native smoothing library (Linux or WSL)
+
+```bash
+(
+  set -e
+  : "${MESQUITE_SRC:?Set MESQUITE_SRC to the unpacked Mesquite 2.3.0 directory}"
+  mkdir -p build/mesquite-2.3.0
+  cd build/mesquite-2.3.0
+  CONFIG_SHELL=/bin/bash SHELL=/bin/bash bash "$MESQUITE_SRC/configure" \
+    --prefix="$HOME/.local/mesquite/2.3.0" --without-cppunit \
+    CC=gcc CXX=g++ CXXFLAGS='-O2 -std=c++98 -fPIC'
+  make SHELL=/bin/bash -j4
+  make SHELL=/bin/bash install
+) &&
+cmake -S Mesh_smoothing/Optimization -B Mesh_smoothing/Optimization/build-mesquite &&
+cmake --build Mesh_smoothing/Optimization/build-mesquite -j4
+```
+
+### Python environment for the FSI workflow
+
 ```bash
 conda create -n fsi python=3.12.0
 conda activate fsi
-```
 
-2.for NN and Kratos-FSI2, mesquite environment packages
-
-```bash
 python -m pip install torch==2.14.0+cu130 --index-url https://download.pytorch.org/whl/cu130
 python -m pip install numpy==2.5.3
 
@@ -41,32 +56,4 @@ python -m pip install --only-binary=:all: \
   KratosLinearSolversApplication==10.4.4 \
   gmsh
 
-# the mesquite-2.3.0 build, first cd the main mesquite then build 
-cd /mnt/e/Research/RL-AMR/mesquite 
-mkdir -p build-linux 
-cd build-linux 
-
-CONFIG_SHELL=/bin/bash SHELL=/bin/bash \
-bash ../mesquite-2.3.0/configure \
-  --prefix="$HOME/.local/mesquite/2.3.0" \
-  --without-cppunit \
-  CC=gcc CXX=g++ CXXFLAGS='-O2 -std=c++98 -fPIC' &&
-
-make SHELL=/bin/bash -j4 
-make SHELL=/bin/bash install
-```
-
-# Build the shared native smoothing libraries on the target Linux machine, from the repository root:
-
-```bash
-cmake -S Smoothing/optimization -B Smoothing/optimization/build-mesquite \
-  -DMESQUITE_ROOT="$HOME/.local/mesquite/2.3.0"
-cmake --build Smoothing/optimization/build-mesquite -j4
-```
-
-3. Run each benchmark through its standard Kratos `MainKratos.py` entry:
-
-```bash
-cd Smoothing/FSI2
-OMP_NUM_THREADS=4 python MainKratos.py
 ```
