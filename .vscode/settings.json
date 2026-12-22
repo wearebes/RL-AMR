@@ -1,6 +1,6 @@
 {
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda",
-    "cmake.sourceDirectory": "${workspaceFolder}/Smoothing/optimization",
+    "cmake.sourceDirectory": "/Users/jcy/research/RL-AMR/Mesh_smoothing/Optimization",
     "C_Cpp.default.compilerPath": "C:\\msys64\\ucrt64\\bin\\g++.exe"
 }

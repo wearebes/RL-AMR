@@ -1,0 +1,15 @@
+{
+    "properties": [
+        {
+            "model_part_name": "Structure",
+            "properties_id": 1,
+            "Material": {
+                "Variables": {
+                    "DENSITY": 1500.0,
+                    "THICKNESS": 1.0
+                },
+                "Tables": {}
+            }
+        }
+    ]
+}

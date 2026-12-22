@@ -1,22 +1,23 @@
-// Traditional CPU FP64 Mesquite 2.3.0 smoothing (PR-CG & Smart Laplacian).
+// Candidate selection, positivity checks, and CPU FP64 Mesquite 2.3.0 smoothing (PR-CG & Smart Laplacian).
 // Supports Gauss-Seidel (sequential) and Jacobi (OpenMP multi-core over 1-ring patches).
 #include "Mesquite_all_headers.hpp"
 #include "ElementQM.hpp"
 #include "ObjectiveFunctionTemplate.hpp"
 #include "SmartLaplacianSmoother.hpp"
 
-#if defined(_OPENMP)
+#ifdef _OPENMP
 #include <omp.h>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <exception>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -24,209 +25,27 @@ using namespace Mesquite;
 
 namespace {
 
-// -----------------------------------------------------------------------------
-// Shared submesh (Gauss-Seidel) and 1-ring patch (Jacobi) helpers
-// -----------------------------------------------------------------------------
+constexpr double kTwoSqrt3 = 3.4641016151377544;
+constexpr int kJacobiStepAttempts = 10;
 
-struct ActiveSubmesh {
-    std::vector<int64_t> sub_to_global;
-    std::vector<double> x;
-    std::vector<int> fixed;
-    std::vector<unsigned long> conn;
-    std::vector<size_t> free_slots;
-
-    size_t num_vertices() const { return sub_to_global.size(); }
-    size_t num_elements() const { return conn.size() / 3; }
-};
-
-bool build_active_submesh(int64_t nv, const double* x, int64_t ne, const int64_t* tri,
-                          const uint8_t* is_free, ActiveSubmesh& sub) {
-    std::vector<uint8_t> in_sub(static_cast<size_t>(nv), 0);
-    std::vector<int64_t> active_tris;
-    for (int64_t e = 0; e < ne; ++e) {
-        const int64_t a = tri[3 * e], b = tri[3 * e + 1], c = tri[3 * e + 2];
-        if (is_free[a] || is_free[b] || is_free[c]) {
-            active_tris.push_back(e);
-            in_sub[static_cast<size_t>(a)] = 1;
-            in_sub[static_cast<size_t>(b)] = 1;
-            in_sub[static_cast<size_t>(c)] = 1;
-        }
-    }
-    if (active_tris.empty()) return false;
-
-    std::vector<unsigned long> global_to_sub(static_cast<size_t>(nv), 0);
-    sub.sub_to_global.clear();
-    for (int64_t i = 0; i < nv; ++i) {
-        if (in_sub[static_cast<size_t>(i)]) {
-            global_to_sub[static_cast<size_t>(i)] = static_cast<unsigned long>(sub.sub_to_global.size());
-            sub.sub_to_global.push_back(i);
-        }
-    }
-
-    const size_t sub_nv = sub.sub_to_global.size();
-    sub.x.resize(3 * sub_nv);
-    sub.fixed.assign(sub_nv, 1);
-    sub.free_slots.clear();
-    for (size_t s = 0; s < sub_nv; ++s) {
-        const int64_t g = sub.sub_to_global[s];
-        std::memcpy(&sub.x[3 * s], x + 3 * g, 3 * sizeof(double));
-        if (is_free[g]) {
-            sub.fixed[s] = 0;
-            sub.free_slots.push_back(s);
-        }
-    }
-
-    const size_t sub_ne = active_tris.size();
-    sub.conn.resize(3 * sub_ne);
-    for (size_t k = 0; k < sub_ne; ++k) {
-        const int64_t e = active_tris[k];
-        sub.conn[3 * k] = global_to_sub[static_cast<size_t>(tri[3 * e])];
-        sub.conn[3 * k + 1] = global_to_sub[static_cast<size_t>(tri[3 * e + 1])];
-        sub.conn[3 * k + 2] = global_to_sub[static_cast<size_t>(tri[3 * e + 2])];
-    }
-    return true;
+inline bool touches_free(const int64_t* t, const uint8_t* is_free) {
+    return is_free[t[0]] || is_free[t[1]] || is_free[t[2]];
 }
 
-bool commit_active_submesh(const ActiveSubmesh& sub, double* x) {
-    for (size_t s : sub.free_slots) {
-        if (!std::isfinite(sub.x[3 * s]) || !std::isfinite(sub.x[3 * s + 1]) ||
-            !std::isfinite(sub.x[3 * s + 2])) {
-            return false;
-        }
-    }
-    for (size_t s : sub.free_slots) {
-        std::memcpy(x + 3 * sub.sub_to_global[s], &sub.x[3 * s], 3 * sizeof(double));
-    }
-    return true;
+inline bool tri_quality_xy(const double* x, const int64_t* t, double& det, double& q) {
+    const double* p0 = x + 3 * t[0];
+    const double* p1 = x + 3 * t[1];
+    const double* p2 = x + 3 * t[2];
+    const double ux = p1[0] - p0[0], uy = p1[1] - p0[1];
+    const double vx = p2[0] - p0[0], vy = p2[1] - p0[1];
+    const double ex = ux - vx,       ey = uy - vy;
+    det = ux * vy - uy * vx;
+    const double denom = (ux * ux + vx * vx + ex * ex) + (uy * uy + vy * vy + ey * ey);
+    q = denom > 0.0 ? kTwoSqrt3 * det / denom : -1.0;
+    return std::isfinite(det) && std::isfinite(denom) && std::isfinite(q);
 }
 
-struct OneRingPatch {
-    int64_t center = -1;
-    std::vector<int64_t> verts;       // verts[0] == center
-    std::vector<int> fixed;           // fixed[0] == 0, fixed[1..] == 1
-    std::vector<unsigned long> conn;  // 3 * num_tris local indices into verts
-};
-
-inline bool tri_positive_xy(const double* x, int64_t a, int64_t b, int64_t c) {
-    const double* p0 = x + 3 * a;
-    const double* p1 = x + 3 * b;
-    const double* p2 = x + 3 * c;
-    const double det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-    return std::isfinite(det) && det > 0.0;
-}
-
-bool build_one_ring_patches(int64_t nv, const double* x, int64_t ne, const int64_t* tri,
-                            const uint8_t* is_free,
-                            std::vector<OneRingPatch>& patches,
-                            std::vector<int64_t>& guarded_tris) {
-    std::vector<std::vector<int64_t>> incident(static_cast<size_t>(nv));
-    guarded_tris.clear();
-    for (int64_t e = 0; e < ne; ++e) {
-        const int64_t a = tri[3 * e], b = tri[3 * e + 1], c = tri[3 * e + 2];
-        if (is_free[a]) incident[static_cast<size_t>(a)].push_back(e);
-        if (is_free[b]) incident[static_cast<size_t>(b)].push_back(e);
-        if (is_free[c]) incident[static_cast<size_t>(c)].push_back(e);
-        if ((is_free[a] || is_free[b] || is_free[c]) && tri_positive_xy(x, a, b, c)) {
-            guarded_tris.push_back(e);
-        }
-    }
-
-    patches.clear();
-    for (int64_t v = 0; v < nv; ++v) {
-        if (!is_free[v]) continue;
-        const auto& inc = incident[static_cast<size_t>(v)];
-        if (inc.empty()) continue;
-
-        OneRingPatch p;
-        p.center = v;
-        p.verts.push_back(v);
-        for (int64_t e : inc) {
-            for (int k = 0; k < 3; ++k) {
-                const int64_t nb = tri[3 * e + k];
-                bool seen = false;
-                for (int64_t existing : p.verts) {
-                    if (existing == nb) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) p.verts.push_back(nb);
-            }
-        }
-        p.fixed.assign(p.verts.size(), 1);
-        p.fixed[0] = 0;
-        p.conn.resize(3 * inc.size());
-        for (size_t t = 0; t < inc.size(); ++t) {
-            const int64_t e = inc[t];
-            for (int k = 0; k < 3; ++k) {
-                const int64_t g = tri[3 * e + k];
-                for (size_t idx = 0; idx < p.verts.size(); ++idx) {
-                    if (p.verts[idx] == g) {
-                        p.conn[3 * t + k] = static_cast<unsigned long>(idx);
-                        break;
-                    }
-                }
-            }
-        }
-        patches.push_back(std::move(p));
-    }
-    return !patches.empty();
-}
-
-bool commit_jacobi_sweep(const std::vector<OneRingPatch>& patches,
-                         const std::vector<double>& next_xy,
-                         const int64_t* tri,
-                         const std::vector<int64_t>& guarded_tris,
-                         double* x) {
-    const size_t n = patches.size();
-    std::vector<double> base_xy(2 * n);
-    bool any_delta = false;
-    for (size_t i = 0; i < n; ++i) {
-        const int64_t v = patches[i].center;
-        base_xy[2 * i] = x[3 * v];
-        base_xy[2 * i + 1] = x[3 * v + 1];
-        if (!std::isfinite(next_xy[2 * i]) || !std::isfinite(next_xy[2 * i + 1])) return false;
-        if (next_xy[2 * i] != base_xy[2 * i] || next_xy[2 * i + 1] != base_xy[2 * i + 1]) {
-            any_delta = true;
-        }
-    }
-    if (!any_delta) return false;
-
-    double step = 1.0;
-    for (int attempt = 0; attempt < 10; ++attempt) {
-        for (size_t i = 0; i < n; ++i) {
-            const int64_t v = patches[i].center;
-            x[3 * v] = base_xy[2 * i] + step * (next_xy[2 * i] - base_xy[2 * i]);
-            x[3 * v + 1] = base_xy[2 * i + 1] + step * (next_xy[2 * i + 1] - base_xy[2 * i + 1]);
-        }
-        bool ok = true;
-        for (int64_t e : guarded_tris) {
-            if (!tri_positive_xy(x, tri[3 * e], tri[3 * e + 1], tri[3 * e + 2])) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-        step *= 0.5;
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        const int64_t v = patches[i].center;
-        x[3 * v] = base_xy[2 * i];
-        x[3 * v + 1] = base_xy[2 * i + 1];
-    }
-    return false;
-}
-
-std::string msq_err_text(const MsqError& err) {
-    std::ostringstream ss;
-    ss << err;
-    return ss.str();
-}
-
-// -----------------------------------------------------------------------------
 // Regularized Mean Ratio metric & Soft-Min objective for PR-CG
-// -----------------------------------------------------------------------------
 
 class RegularizedMeanRatio : public ElementQM {
     double delta;
@@ -294,7 +113,7 @@ class SoftMinObjective : public ObjectiveFunctionTemplate {
     double alpha;
 
     struct Evaluation {
-        double quality;
+        double quality, weight;
         std::vector<size_t> indices;
         std::vector<Vector3D> gradient;
     };
@@ -330,14 +149,15 @@ class SoftMinObjective : public ObjectiveFunctionTemplate {
         }
 
         double sum = 0.0;
-        for (const Evaluation& sample : samples) {
-            sum += std::exp(-alpha * (sample.quality - minimum));
+        for (Evaluation& sample : samples) {
+            sample.weight = std::exp(-alpha * (sample.quality - minimum));
+            sum += sample.weight;
         }
         value = -minimum + std::log(sum) / alpha;
 
         if (gradient) {
             for (const Evaluation& sample : samples) {
-                const double weight = std::exp(-alpha * (sample.quality - minimum)) / sum;
+                const double weight = sample.weight / sum;
                 for (size_t j = 0; j < sample.indices.size(); ++j) {
                     (*gradient)[sample.indices[j]] -= weight * sample.gradient[j];
                 }
@@ -363,318 +183,264 @@ public:
     }
 };
 
-// -----------------------------------------------------------------------------
-// Solvers: PR-CG (method = 0) and Smart Laplacian (method = 1)
-// -----------------------------------------------------------------------------
+// Both methods use the same Mesquite queue and iteration policy.
+struct Solver {
+    int method, inner_limit;
+    double delta, alpha, plane_z;
 
-int run_mesquite_prcg(int64_t nv, double* x, int64_t ne, const int64_t* tri,
-                      const uint8_t* is_free, int32_t scheme, int32_t num_threads,
-                      int32_t inner_limit, int32_t outer_limit,
-                      double delta, double alpha, std::string& err_msg) {
-    if (inner_limit < 1 || !std::isfinite(delta) || delta <= 0.0 ||
-        !std::isfinite(alpha) || alpha <= 0.0) {
-        err_msg = "PR-CG requires inner_limit >= 1, delta > 0, alpha > 0";
-        return 3;
-    }
+    void run(ArrayMesh& mesh, int sweeps) const {
+        PlanarDomain plane(PlanarDomain::XY, plane_z);
+        MeshDomainAssoc domain(&mesh, &plane);
+        TerminationCriterion inner, outer;
+        inner.add_iteration_limit(method == 0 ? inner_limit : 1);
+        outer.add_iteration_limit(sweeps);
 
-    const double plane_z = x[2];
-
-    if (scheme == 0) {
-        ActiveSubmesh sub;
-        if (!build_active_submesh(nv, x, ne, tri, is_free, sub)) return 0;
-
-        try {
-            ArrayMesh mesh(3, sub.num_vertices(), sub.x.data(), sub.fixed.data(),
-                           sub.num_elements(), TRIANGLE, sub.conn.data());
-            PlanarDomain plane(PlanarDomain::XY, plane_z);
-            MeshDomainAssoc assoc(&mesh, &plane);
+        auto optimize = [&](QualityImprover& smoother) {
+            smoother.set_inner_termination_criterion(&inner);
+            smoother.set_outer_termination_criterion(&outer);
             MsqError err;
+            InstructionQueue queue;
+            queue.set_master_quality_improver(&smoother, err);
+            if (!err) queue.run_instructions(&domain, err);
+            if (err) {
+                std::ostringstream message;
+                message << err;
+                throw std::runtime_error(message.str());
+            }
+        };
 
+        if (method == 0) {
             RegularizedMeanRatio metric(delta);
             SoftMinObjective objective(&metric, alpha);
             ConjugateGradient prcg(&objective);
             prcg.use_element_on_vertex_patch();
-            prcg.do_gauss_optimization();
+            optimize(prcg);
+        } else {
+            SmartLaplacianSmoother laplacian;
+            optimize(laplacian);
+        }
+    }
+};
 
-            TerminationCriterion inner, outer;
-            inner.add_iteration_limit(inner_limit);
-            outer.add_iteration_limit(outer_limit);
-            prcg.set_inner_termination_criterion(&inner);
-            prcg.set_outer_termination_criterion(&outer);
+// ArrayMesh borrows these buffers. Keep global vertex order for Gauss-Seidel.
+struct Patch {
+    std::vector<int64_t> vertices;
+    std::vector<unsigned long> conn;
+    std::vector<int> fixed;
+    std::vector<double> xyz;
 
-            InstructionQueue queue;
-            queue.set_master_quality_improver(&prcg, err);
-            if (err) { err_msg = msq_err_text(err); return 4; }
-            queue.run_instructions(&assoc, err);
-            if (err) { err_msg = msq_err_text(err); return 4; }
-
-            if (!commit_active_submesh(sub, x)) {
-                err_msg = "PR-CG produced nonfinite coordinates";
-                return 4;
+    void add_ring_triangle(const int64_t* t) {
+        for (int j = 0; j < 3; ++j) {
+            auto pos = std::find(vertices.begin(), vertices.end(), t[j]);
+            conn.push_back(pos - vertices.begin());
+            if (pos == vertices.end()) {
+                vertices.push_back(t[j]);
+                fixed.push_back(1);
             }
-            return 0;
-        } catch (const std::exception& e) {
-            err_msg = e.what();
-            return 4;
-        } catch (...) {
-            err_msg = "Unknown exception in run_mesquite_prcg (Gauss-Seidel)";
-            return 4;
         }
     }
 
-    std::vector<OneRingPatch> patches;
-    std::vector<int64_t> guarded_tris;
-    if (!build_one_ring_patches(nv, x, ne, tri, is_free, patches, guarded_tris)) return 0;
-
-    const int64_t np = static_cast<int64_t>(patches.size());
-    std::vector<double> next_xy(2 * static_cast<size_t>(np), 0.0);
-#if defined(_OPENMP)
-    const int threads = (num_threads > 0) ? num_threads : omp_get_max_threads();
-#else
-    (void)num_threads;
-#endif
-
-    for (int32_t outer_it = 0; outer_it < outer_limit; ++outer_it) {
-        int failed = 0;
-        std::string first_err;
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(threads)
-#endif
-        for (int64_t i = 0; i < np; ++i) {
-            try {
-                const auto& p = patches[static_cast<size_t>(i)];
-                std::vector<double> px(3 * p.verts.size());
-                for (size_t k = 0; k < p.verts.size(); ++k) {
-                    std::memcpy(&px[3 * k], x + 3 * p.verts[k], 3 * sizeof(double));
-                }
-
-                ArrayMesh mesh(3, p.verts.size(), px.data(), p.fixed.data(),
-                               p.conn.size() / 3, TRIANGLE, p.conn.data());
-                PlanarDomain plane(PlanarDomain::XY, plane_z);
-                MeshDomainAssoc assoc(&mesh, &plane);
-                MsqError err;
-
-                RegularizedMeanRatio metric(delta);
-                SoftMinObjective objective(&metric, alpha);
-                ConjugateGradient prcg(&objective);
-                prcg.use_element_on_vertex_patch();
-
-                TerminationCriterion inner, outer;
-                inner.add_iteration_limit(inner_limit);
-                outer.add_iteration_limit(1);
-                prcg.set_inner_termination_criterion(&inner);
-                prcg.set_outer_termination_criterion(&outer);
-
-                InstructionQueue queue;
-                queue.set_master_quality_improver(&prcg, err);
-                if (!err) queue.run_instructions(&assoc, err);
-                if (err) {
-#if defined(_OPENMP)
-#pragma omp critical
-#endif
-                    {
-                        if (!failed) {
-                            failed = 1;
-                            first_err = msq_err_text(err);
-                        }
-                    }
-                    continue;
-                }
-                next_xy[2 * static_cast<size_t>(i)] = px[0];
-                next_xy[2 * static_cast<size_t>(i) + 1] = px[1];
-            } catch (const std::exception& e) {
-#if defined(_OPENMP)
-#pragma omp critical
-#endif
-                {
-                    if (!failed) {
-                        failed = 1;
-                        first_err = e.what();
-                    }
-                }
-            } catch (...) {
-#if defined(_OPENMP)
-#pragma omp critical
-#endif
-                {
-                    if (!failed) {
-                        failed = 1;
-                        first_err = "Unknown exception in PR-CG Jacobi";
-                    }
-                }
-            }
-        }
-
-        if (failed) {
-            err_msg = first_err;
-            return 4;
-        }
-        if (!commit_jacobi_sweep(patches, next_xy, tri, guarded_tris, x)) {
-            break;
-        }
+    void load(const double* x) {
+        xyz.resize(3 * vertices.size());
+        for (size_t i = 0; i < vertices.size(); ++i)
+            std::copy_n(x + 3 * vertices[i], 3, xyz.data() + 3 * i);
     }
-    return 0;
+
+    bool ring_stats(int& inv, double& q_min) const {
+        inv = 0;
+        q_min = std::numeric_limits<double>::infinity();
+        for (size_t e = 0; e < conn.size(); e += 3) {
+            const int64_t t[3] = {
+                static_cast<int64_t>(conn[e]),
+                static_cast<int64_t>(conn[e + 1]),
+                static_cast<int64_t>(conn[e + 2]),
+            };
+            double det = 0.0, q = 0.0;
+            if (!tri_quality_xy(xyz.data(), t, det, q)) return false;
+            if (det <= 0.0) ++inv;
+            if (q < q_min) q_min = q;
+        }
+        return true;
+    }
+
+    void solve(const Solver& solver, const double* x, int sweeps) {
+        load(x);
+        ArrayMesh mesh(3, vertices.size(), xyz.data(), fixed.data(),
+                       conn.size() / 3, TRIANGLE, conn.data());
+        solver.run(mesh, sweeps);
+    }
+};
+
+void gauss_seidel(const Solver& solver, int64_t nv, double* x, int64_t ne,
+                  const int64_t* tri, const uint8_t* is_free, int sweeps) {
+    Patch patch;
+    std::vector<unsigned long> local(nv);
+    for (int64_t e = 0; e < ne; ++e) {
+        const auto* t = tri + 3 * e;
+        if (!touches_free(t, is_free)) continue;
+        patch.conn.insert(patch.conn.end(), t, t + 3);
+        for (int k = 0; k < 3; ++k) local[t[k]] = 1;
+    }
+    if (patch.conn.empty()) return;
+    for (int64_t v = 0; v < nv; ++v) {
+        if (!local[v]) continue;
+        local[v] = patch.vertices.size();
+        patch.vertices.push_back(v);
+        patch.fixed.push_back(!is_free[v]);
+    }
+    for (auto& v : patch.conn) v = local[v];
+
+    patch.solve(solver, x, sweeps);
+    for (size_t i = 0; i < patch.vertices.size(); ++i) {
+        if (patch.fixed[i]) continue;
+        const double* point = patch.xyz.data() + 3 * i;
+        if (!std::all_of(point, point + 3, [](double v) { return std::isfinite(v); }))
+            throw std::runtime_error("Mesquite produced nonfinite coordinates");
+    }
+    for (size_t i = 0; i < patch.vertices.size(); ++i) {
+        if (!patch.fixed[i]) std::copy_n(patch.xyz.data() + 3 * i, 3, x + 3 * patch.vertices[i]);
+    }
 }
 
-int run_mesquite_smart_laplacian(int64_t nv, double* x, int64_t ne, const int64_t* tri,
-                                 const uint8_t* is_free, int32_t scheme, int32_t num_threads,
-                                 int32_t outer_limit, std::string& err_msg) {
-    const double plane_z = x[2];
-
-    if (scheme == 0) {
-        ActiveSubmesh sub;
-        if (!build_active_submesh(nv, x, ne, tri, is_free, sub)) return 0;
-
-        try {
-            ArrayMesh mesh(3, sub.num_vertices(), sub.x.data(), sub.fixed.data(),
-                           sub.num_elements(), TRIANGLE, sub.conn.data());
-            PlanarDomain plane(PlanarDomain::XY, plane_z);
-            MeshDomainAssoc assoc(&mesh, &plane);
-            MsqError err;
-
-            SmartLaplacianSmoother smoother;
-            smoother.do_gauss_optimization();
-            TerminationCriterion inner, outer;
-            inner.add_iteration_limit(1);
-            outer.add_iteration_limit(outer_limit);
-            smoother.set_inner_termination_criterion(&inner);
-            smoother.set_outer_termination_criterion(&outer);
-
-            InstructionQueue queue;
-            queue.set_master_quality_improver(&smoother, err);
-            if (err) { err_msg = msq_err_text(err); return 4; }
-            queue.run_instructions(&assoc, err);
-            if (err) { err_msg = msq_err_text(err); return 4; }
-
-            if (!commit_active_submesh(sub, x)) {
-                err_msg = "SmartLaplacian produced nonfinite coordinates";
-                return 4;
+#ifdef _OPENMP
+// Each thread solves a one-free-vertex patch against the same frozen coordinates.
+void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
+            const int64_t* tri, const uint8_t* is_free, int sweeps, int threads) {
+    std::vector<Patch> patches;
+    std::vector<int64_t> slot(nv, -1);
+    std::vector<const int64_t*> touched;
+    for (int64_t e = 0; e < ne; ++e) {
+        const auto* t = tri + 3 * e;
+        if (!touches_free(t, is_free)) continue;
+        touched.push_back(t);
+        for (int k = 0; k < 3; ++k) {
+            const auto v = t[k];
+            if (!is_free[v]) continue;
+            if (slot[v] < 0) {
+                slot[v] = patches.size();
+                patches.emplace_back();
+                patches.back().vertices.push_back(v);
+                patches.back().fixed.push_back(0);
             }
-            return 0;
-        } catch (const std::exception& e) {
-            err_msg = e.what();
-            return 4;
-        } catch (...) {
-            err_msg = "Unknown exception in run_mesquite_smart_laplacian (Gauss-Seidel)";
-            return 4;
+            patches[slot[v]].add_ring_triangle(t);
         }
     }
 
-    std::vector<OneRingPatch> patches;
-    std::vector<int64_t> guarded_tris;
-    if (!build_one_ring_patches(nv, x, ne, tri, is_free, patches, guarded_tris)) return 0;
+    if (!threads) threads = omp_get_max_threads();
+    std::vector<std::array<double, 2>> base(patches.size());
+    std::vector<uint8_t> moving_vertices(static_cast<size_t>(nv), 0);
+    std::vector<size_t> moving_patches;
+    std::vector<std::pair<const int64_t*, bool>> affected;
 
-    const int64_t np = static_cast<int64_t>(patches.size());
-    std::vector<double> next_xy(2 * static_cast<size_t>(np), 0.0);
-#if defined(_OPENMP)
-    const int threads = (num_threads > 0) ? num_threads : omp_get_max_threads();
-#else
-    (void)num_threads;
-#endif
-
-    for (int32_t outer_it = 0; outer_it < outer_limit; ++outer_it) {
-        int failed = 0;
-        std::string first_err;
-
-#if defined(_OPENMP)
+    for (int sweep = 0; sweep < sweeps; ++sweep) {
+        std::exception_ptr failure;
 #pragma omp parallel for schedule(static) num_threads(threads)
-#endif
-        for (int64_t i = 0; i < np; ++i) {
+        for (int64_t i = 0; i < static_cast<int64_t>(patches.size()); ++i) {
+            auto& p = patches[i];
+            std::copy_n(x + 3 * p.vertices.front(), 2, base[i].begin());
+            p.load(x);
+            int before_inv = 0, after_inv = 0;
+            double before_q = 0.0, after_q = 0.0;
+            const bool before_ok = p.ring_stats(before_inv, before_q);
             try {
-                const auto& p = patches[static_cast<size_t>(i)];
-                std::vector<double> px(3 * p.verts.size());
-                for (size_t k = 0; k < p.verts.size(); ++k) {
-                    std::memcpy(&px[3 * k], x + 3 * p.verts[k], 3 * sizeof(double));
-                }
-
-                ArrayMesh mesh(3, p.verts.size(), px.data(), p.fixed.data(),
+                ArrayMesh mesh(3, p.vertices.size(), p.xyz.data(), p.fixed.data(),
                                p.conn.size() / 3, TRIANGLE, p.conn.data());
-                PlanarDomain plane(PlanarDomain::XY, plane_z);
-                MeshDomainAssoc assoc(&mesh, &plane);
-                MsqError err;
-
-                SmartLaplacianSmoother smoother;
-                TerminationCriterion inner, outer;
-                inner.add_iteration_limit(1);
-                outer.add_iteration_limit(1);
-                smoother.set_inner_termination_criterion(&inner);
-                smoother.set_outer_termination_criterion(&outer);
-
-                InstructionQueue queue;
-                queue.set_master_quality_improver(&smoother, err);
-                if (!err) queue.run_instructions(&assoc, err);
-                if (err) {
-#if defined(_OPENMP)
-#pragma omp critical
-#endif
-                    {
-                        if (!failed) {
-                            failed = 1;
-                            first_err = msq_err_text(err);
-                        }
-                    }
-                    continue;
-                }
-                next_xy[2 * static_cast<size_t>(i)] = px[0];
-                next_xy[2 * static_cast<size_t>(i) + 1] = px[1];
-            } catch (const std::exception& e) {
-#if defined(_OPENMP)
-#pragma omp critical
-#endif
-                {
-                    if (!failed) {
-                        failed = 1;
-                        first_err = e.what();
-                    }
-                }
+                solver.run(mesh, 1);
             } catch (...) {
-#if defined(_OPENMP)
 #pragma omp critical
-#endif
                 {
-                    if (!failed) {
-                        failed = 1;
-                        first_err = "Unknown exception in SmartLaplacian Jacobi";
-                    }
+                    if (!failure) failure = std::current_exception();
                 }
+                continue;
+            }
+            if (!before_ok || !std::isfinite(p.xyz[0]) || !std::isfinite(p.xyz[1]) ||
+                !p.ring_stats(after_inv, after_q) || after_inv > before_inv || after_q < before_q) {
+                std::copy_n(base[i].begin(), 2, p.xyz.begin());
             }
         }
+        if (failure) std::rethrow_exception(failure);
 
-        if (failed) {
-            err_msg = first_err;
-            return 4;
+        std::fill(moving_vertices.begin(), moving_vertices.end(), 0);
+        moving_patches.clear();
+        for (size_t i = 0; i < patches.size(); ++i) {
+            const auto& next = patches[i].xyz;
+            if (next[0] != base[i][0] || next[1] != base[i][1]) {
+                moving_vertices[static_cast<size_t>(patches[i].vertices.front())] = 1;
+                moving_patches.push_back(i);
+            }
         }
-        if (!commit_jacobi_sweep(patches, next_xy, tri, guarded_tris, x)) {
-            break;
+        if (moving_patches.empty()) break;
+
+        affected.clear();
+        double before_min = std::numeric_limits<double>::infinity();
+        bool valid_before = true;
+        for (size_t e = 0; e < touched.size(); ++e) {
+            const int64_t* t = touched[e];
+            if (!(moving_vertices[static_cast<size_t>(t[0])] ||
+                  moving_vertices[static_cast<size_t>(t[1])] ||
+                  moving_vertices[static_cast<size_t>(t[2])])) {
+                continue;
+            }
+            double det = 0.0, q = 0.0;
+            if (!tri_quality_xy(x, t, det, q)) {
+                valid_before = false;
+                break;
+            }
+            if (q < before_min) before_min = q;
+            affected.emplace_back(t, det > 0.0);
+        }
+        if (!valid_before) break;
+
+        // A simultaneous update can degrade or invert a shared triangle even if each 1-ring solve passed.
+        bool accepted = false;
+        double step = 1.0;
+        for (int attempt = 0; attempt < kJacobiStepAttempts; ++attempt) {
+            for (size_t k = 0; k < moving_patches.size(); ++k) {
+                const size_t idx = moving_patches[k];
+                double* dst = x + 3 * patches[idx].vertices.front();
+                dst[0] = base[idx][0] + step * (patches[idx].xyz[0] - base[idx][0]);
+                dst[1] = base[idx][1] + step * (patches[idx].xyz[1] - base[idx][1]);
+            }
+            accepted = std::all_of(
+                affected.begin(), affected.end(),
+                [&](const std::pair<const int64_t*, bool>& item) {
+                    double det = 0.0, q = 0.0;
+                    return tri_quality_xy(x, item.first, det, q) &&
+                           (!item.second || det > 0.0) && q >= before_min;
+                });
+            if (accepted) break;
+            step *= 0.5;
+        }
+        if (!accepted) {
+            for (size_t k = 0; k < moving_patches.size(); ++k) {
+                const size_t idx = moving_patches[k];
+                std::copy_n(base[idx].begin(), 2, x + 3 * patches[idx].vertices.front());
+            }
+            return;
         }
     }
-    return 0;
 }
+#endif
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
 // Exported C ABI
-// -----------------------------------------------------------------------------
 
 extern "C" {
 
 int32_t mesh_smoothing_abi_version() {
-    return 2;
+    return 3;
 }
 
 int32_t mesh_smoothing_has_openmp() {
-#if defined(_OPENMP)
+#ifdef _OPENMP
     return 1;
 #else
     return 0;
 #endif
 }
 
-// Single-pass C++ quality scan + candidate vertex selection.
-// Writes 0/1 flags to out_is_free (length nv) and selected vertex indices to out_selected (length nv).
-// Returns the number of selected free vertices.
+// Select free vertices in global ID order, subject to the budget.
 int64_t mesh_select_candidates(
     int64_t nv, const double* x,
     int64_t ne, const int64_t* tri,
@@ -687,79 +453,48 @@ int64_t mesh_select_candidates(
         return 0;
     }
 
-    std::memset(out_is_free, 0, static_cast<size_t>(nv));
-
-    if (quality_threshold >= 1.0) {
-        int64_t count = 0;
-        for (int64_t v = 0; v < nv; ++v) {
-            if (!fixed[v]) {
-                out_is_free[v] = 1;
-                out_selected[count++] = v;
-                if (budget > 0 && count >= budget) break;
-            }
-        }
-        return count;
-    }
-
-    constexpr double kTwoSqrt3 = 3.4641016151377544;
-    for (int64_t e = 0; e < ne; ++e) {
-        const int64_t a = tri[3 * e];
-        const int64_t b = tri[3 * e + 1];
-        const int64_t c = tri[3 * e + 2];
-        const double* p0 = x + 3 * a;
-        const double* p1 = x + 3 * b;
-        const double* p2 = x + 3 * c;
-
-        const double e01x = p1[0] - p0[0], e01y = p1[1] - p0[1];
-        const double e12x = p2[0] - p1[0], e12y = p2[1] - p1[1];
-        const double e20x = p0[0] - p2[0], e20y = p0[1] - p2[1];
-
-        const double det = e01x * (p2[1] - p0[1]) - e01y * (p2[0] - p0[0]);
-        const double denom = e01x * e01x + e01y * e01y +
-                             e12x * e12x + e12y * e12y +
-                             e20x * e20x + e20y * e20y;
-        const bool bad = !(det > 0.0) || !(denom > 0.0) ||
-                         !std::isfinite(det) || !std::isfinite(denom) ||
-                         (kTwoSqrt3 * det < quality_threshold * denom);
-        if (bad) {
-            if (!fixed[a]) out_is_free[a] = 1;
-            if (!fixed[b]) out_is_free[b] = 1;
-            if (!fixed[c]) out_is_free[c] = 1;
+    const bool select_all = quality_threshold >= 1.0;
+    std::fill_n(out_is_free, nv, select_all);
+    const int64_t scan_count = select_all ? 0 : ne;
+    for (int64_t e = 0; e < scan_count; ++e) {
+        const auto* t = tri + 3 * e;
+        double det = 0.0, q = 0.0;
+        if (!tri_quality_xy(x, t, det, q) || !(det > 0.0) || q < quality_threshold) {
+            out_is_free[t[0]] = out_is_free[t[1]] = out_is_free[t[2]] = 1;
         }
     }
 
+    const int64_t limit = budget > 0 ? budget : nv;
     int64_t count = 0;
     for (int64_t v = 0; v < nv; ++v) {
-        if (out_is_free[v]) {
-            if (budget > 0 && count >= budget) {
-                out_is_free[v] = 0;
-            } else {
-                out_selected[count++] = v;
-            }
-        }
+        out_is_free[v] = out_is_free[v] && !fixed[v] && count < limit;
+        if (out_is_free[v]) out_selected[count++] = v;
     }
     return count;
 }
 
-// Single-pass C++ inversion check after moving selected vertices.
-// Returns 1 if no previously positive triangle touching any free vertex became non-positive/non-finite.
-int32_t mesh_check_positive(
+// Returns 1 if touched triangles stay finite, preserve positive area, and do not degrade minimum quality.
+int32_t mesh_check_commit(
     int64_t nv, const double* x_before, const double* x_after,
     int64_t ne, const int64_t* tri,
     const uint8_t* is_free) {
     if (!x_before || !x_after || nv <= 0 || !tri || ne <= 0 || !is_free) {
         return 0;
     }
+    double before_min = std::numeric_limits<double>::infinity();
+    double after_min = std::numeric_limits<double>::infinity();
     for (int64_t e = 0; e < ne; ++e) {
-        const int64_t a = tri[3 * e];
-        const int64_t b = tri[3 * e + 1];
-        const int64_t c = tri[3 * e + 2];
-        if (!is_free[a] && !is_free[b] && !is_free[c]) continue;
-        if (tri_positive_xy(x_before, a, b, c) && !tri_positive_xy(x_after, a, b, c)) {
+        const auto* t = tri + 3 * e;
+        if (!touches_free(t, is_free)) continue;
+        double b_det = 0.0, b_q = 0.0, a_det = 0.0, a_q = 0.0;
+        if (!tri_quality_xy(x_before, t, b_det, b_q) || !tri_quality_xy(x_after, t, a_det, a_q))
             return 0;
-        }
+        if (b_det > 0.0 && !(a_det > 0.0))
+            return 0;
+        if (b_q < before_min) before_min = b_q;
+        if (a_q < after_min) after_min = a_q;
     }
-    return 1;
+    return !(after_min < before_min);
 }
 
 int mesh_smooth(
@@ -776,9 +511,9 @@ int mesh_smooth(
     char* error, uint64_t error_size) {
     if (error && error_size > 0) error[0] = 0;
 
-    auto fail = [&](int code, const std::string& msg) {
+    auto fail = [&](int code, const char* msg) {
         if (error && error_size > 0) {
-            std::snprintf(error, static_cast<size_t>(error_size), "%s", msg.c_str());
+            std::snprintf(error, static_cast<size_t>(error_size), "%s", msg);
         }
         return code;
     };
@@ -789,21 +524,28 @@ int mesh_smooth(
         return fail(3, "Invalid arguments to mesh_smooth");
     }
 
-    if (scheme == 1 && !mesh_smoothing_has_openmp()) {
-        return fail(3, "Traditional Jacobi requires libmesh_smoothing built with OpenMP");
+    if (method == 0 && (inner_limit < 1 || !std::isfinite(delta) || delta <= 0.0 ||
+                        !std::isfinite(alpha) || alpha <= 0.0)) {
+        return fail(3, "PR-CG requires inner_limit >= 1, delta > 0, alpha > 0");
     }
 
-    std::string err_msg;
-    int status = 0;
-    if (method == 0) {
-        status = run_mesquite_prcg(nv, x, ne, tri, is_free, scheme, num_threads,
-                                   inner_limit, outer_limit, delta, alpha, err_msg);
-    } else {
-        status = run_mesquite_smart_laplacian(nv, x, ne, tri, is_free, scheme, num_threads,
-                                              outer_limit, err_msg);
+    const Solver solver{method, inner_limit, delta, alpha, x[2]};
+    try {
+        if (scheme == 0) {
+            gauss_seidel(solver, nv, x, ne, tri, is_free, outer_limit);
+        } else {
+#ifdef _OPENMP
+            jacobi(solver, nv, x, ne, tri, is_free, outer_limit, num_threads);
+#else
+            return fail(3, "Traditional Jacobi requires libmesh_smoothing built with OpenMP");
+#endif
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        return fail(4, e.what());
+    } catch (...) {
+        return fail(4, "Unknown Mesquite exception");
     }
-    if (status != 0) return fail(status, err_msg);
-    return 0;
 }
 
 }  // extern "C"

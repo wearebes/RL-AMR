@@ -28,13 +28,14 @@ from KratosMultiphysics.MeshMovingApplication.mesh_moving_analysis import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FSI2_DIR = REPO_ROOT / "Mesh_smoothing" / "FSI2"
-OPT_DIR = REPO_ROOT / "Mesh_smoothing" / "Optimization"
-DEFAULT_WEIGHTS = REPO_ROOT / "Mesh_smoothing" / "Dataset" / "model" / "MLP_tri.pt"
-if str(OPT_DIR) not in sys.path:
-    sys.path.insert(0, str(OPT_DIR))
+MESH_SMOOTHING_DIR = REPO_ROOT / "Mesh_smoothing"
+FSI2_DIR = MESH_SMOOTHING_DIR / "FSI2"
+OPT_DIR = MESH_SMOOTHING_DIR / "Optimization"
+DEFAULT_WEIGHTS = MESH_SMOOTHING_DIR / "Dataset" / "model" / "MLP_tri.pt"
+if str(MESH_SMOOTHING_DIR) not in sys.path:
+    sys.path.insert(0, str(MESH_SMOOTHING_DIR))
 
-from kratos_smoothing import KratosMeshSmoother  # noqa: E402
+from Common.run_kratos import KratosMeshSmoother  # noqa: E402
 from beam_motion import compute_beam_trajectory  # noqa: E402
 
 DEFAULT_FLUID_MDPA = FSI2_DIR / "fsi_turek_FSI2_Fluid"

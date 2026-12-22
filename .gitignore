@@ -3,10 +3,9 @@ __pycache__/
 *.pyc
 .DS_Store
 /mesquite/build-linux/
-/Smoothing/FSI2/build-mesquite/
-/Smoothing/optimization/build-mesquite/
 /Smoothing/data/
 /.licenses/
 /docs/
 /.planning
 /build
+/Mesh_smoothing/Optimization/build/

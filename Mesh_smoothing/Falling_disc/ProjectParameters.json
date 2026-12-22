@@ -88,7 +88,6 @@
             "grad_u_hmin": 100.0,
             "gap_cells_N_D": 3,
             "gradation_value": 1.25,
-            "hausdorff_value": 1e-05,
             "echo_level": 0
         }
     },

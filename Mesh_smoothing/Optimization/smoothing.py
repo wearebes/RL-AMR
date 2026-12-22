@@ -1,23 +1,23 @@
-"""Unified mesh smoothing entry point for traditional (CPU FP64) and model (CPU/CUDA, FP32/FP64) methods."""
+"""Unified mesh smoothing entry point for Mesquite (CPU FP64) and LibTorch DualMLP (CPU/CUDA, FP32/FP64)."""
+from collections import defaultdict
 import ctypes as ct
 from dataclasses import dataclass
-import math
+from functools import cache
 from pathlib import Path
+import sys
+from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import numpy as np
 
 _OPT_DIR = Path(__file__).resolve().parent
-_DEFAULT_LIB = _OPT_DIR / "build" / "libmesh_smoothing.so"
-_TWO_SQRT3 = 2.0 * math.sqrt(3.0)
-_EXPECTED_ABI = 2
+_BUILD_DIR = _OPT_DIR / "build"
+_DEFAULT_LIB = _BUILD_DIR / ("libmesh_smoothing.dylib" if sys.platform == "darwin" else "libmesh_smoothing.so")
+_EXPECTED_ABI = 3
 
 TRADITIONAL_METHODS = {"prcg": 0, "smart_laplacian": 1}
-MODEL_METHODS = {"dual_mlp", "vasonet", "mlp"}
-ALL_METHODS = tuple(TRADITIONAL_METHODS) + tuple(MODEL_METHODS)
+SCRIPT_METHODS = {"script", "cnns", "edge_cnns", "egnn", "gnnrl"}
 SCHEMES = {"gauss_seidel": 0, "jacobi": 1}
-
-_LIB_CACHE = {}
 
 
 @dataclass
@@ -29,21 +29,9 @@ class SmoothStats:
     rejected: int = 0
 
 
-def _load_library(library_path=None):
-    path = Path(library_path) if library_path is not None else _DEFAULT_LIB
-    if not path.exists():
-        for ext in (".so", ".dylib", ".dll"):
-            alt = path.with_suffix(ext)
-            if alt.exists():
-                path = alt
-                break
-
-    key = str(path.resolve())
-    lib = _LIB_CACHE.get(key)
-    if lib is not None:
-        return lib
-
-    lib = ct.CDLL(key)
+@cache
+def _load_library(library_path):
+    lib = ct.CDLL(str(library_path))
     lib.mesh_smoothing_abi_version.argtypes = []
     lib.mesh_smoothing_abi_version.restype = ct.c_int32
     if int(lib.mesh_smoothing_abi_version()) != _EXPECTED_ABI:
@@ -63,14 +51,14 @@ def _load_library(library_path=None):
     ]
     lib.mesh_select_candidates.restype = ct.c_int64
 
-    lib.mesh_check_positive.argtypes = [
+    lib.mesh_check_commit.argtypes = [
         ct.c_int64,
         arr(np.float64, ndim=2, flags="C_CONTIGUOUS"),
         arr(np.float64, ndim=2, flags="C_CONTIGUOUS"),
         ct.c_int64, arr(np.int64, ndim=2, flags="C_CONTIGUOUS"),
         arr(np.uint8, ndim=1, flags="C_CONTIGUOUS"),
     ]
-    lib.mesh_check_positive.restype = ct.c_int32
+    lib.mesh_check_commit.restype = ct.c_int32
 
     lib.mesh_smooth.argtypes = [
         ct.c_int64, arr(np.float64, ndim=2, flags="C_CONTIGUOUS"),
@@ -81,177 +69,323 @@ def _load_library(library_path=None):
         ct.POINTER(ct.c_char), ct.c_uint64,
     ]
     lib.mesh_smooth.restype = ct.c_int
-    _LIB_CACHE[key] = lib
     return lib
 
 
-def try_load_library(library_path=None):
-    try:
-        return _load_library(library_path)
-    except (FileNotFoundError, OSError, RuntimeError):
-        return None
+@cache
+def _load_torch_smoothing():
+    if str(_BUILD_DIR) not in sys.path:
+        sys.path.insert(0, str(_BUILD_DIR))
+    import torch
+    import torch_smoothing
+    return torch, torch_smoothing
 
 
-def prepare_backend(
-    method: str,
-    scheme: str,
-    device: str,
-    precision: str,
-    *,
-    weights_path: str | Path | None = None,
-    library_path: str | Path | None = None,
-):
-    m, s, d, p = method.lower(), scheme.lower(), device.lower(), precision.lower()
-    if m in TRADITIONAL_METHODS:
-        if d != "cpu" or p != "fp64":
-            raise ValueError(f"Traditional method '{m}' requires device='cpu', precision='fp64'")
-        lib = _load_library(library_path)
-        if s == "jacobi" and not bool(lib.mesh_smoothing_has_openmp()):
-            raise RuntimeError("Traditional Jacobi requires libmesh_smoothing built with OpenMP")
-        return lib
+@cache
+def prepare_model(device: str, precision: str, weights_path: str | Path):
+    """Load and cache weights once into a LibTorch DualMLP model."""
+    torch, torch_smoothing = _load_torch_smoothing()
+    if precision == "fp32":
+        torch.set_float32_matmul_precision("highest")
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = False
 
-    if d.startswith("cuda") and s != "jacobi":
-        raise ValueError("CUDA model execution only supports scheme='jacobi'")
-    if not weights_path:
-        raise ValueError(f"Model method '{m}' requires weights_path")
-
-    from model_smoothing import prepare_model
-
-    return prepare_model(m, d, p, weights_path)
+    sd = torch.load(weights_path, map_location="cpu", weights_only=True)
+    if isinstance(sd, dict) and "model" in sd:
+        sd = sd["model"]
+    elif isinstance(sd, dict) and "state_dict" in sd:
+        sd = sd["state_dict"]
+    return torch_smoothing.DualMLP(sd, device, precision == "fp32")
 
 
-def _tri_det_and_quality(coords3: np.ndarray, tris: np.ndarray):
-    p0 = coords3[tris[:, 0], :2]
-    p1 = coords3[tris[:, 1], :2]
-    p2 = coords3[tris[:, 2], :2]
-    e01 = p1 - p0
-    e12 = p2 - p1
-    e20 = p0 - p2
-    det = e01[:, 0] * (p2[:, 1] - p0[:, 1]) - e01[:, 1] * (p2[:, 0] - p0[:, 0])
-    denom = np.sum(e01 * e01 + e12 * e12 + e20 * e20, axis=1)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        q = np.where(denom > 0.0, _TWO_SQRT3 * det / denom, 0.0)
-    ok = np.isfinite(det) & np.isfinite(denom) & (denom > 0.0) & np.isfinite(q)
-    return det, q, ok
+@cache
+def prepare_script_model(device: str, precision: str, weights_path: str | Path):
+    """Load any Mesh_smoothing/model checkpoint via TorchScript into C++ LibTorch."""
+    torch, torch_smoothing = _load_torch_smoothing()
+    repo_root = str(_OPT_DIR.parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from Mesh_smoothing.model.models import DualMLP, MODELS
 
+    if precision == "fp32":
+        torch.set_float32_matmul_precision("highest")
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = False
 
-def _smooth_prepared(
-    coordinates: np.ndarray,
-    tris: np.ndarray,
-    fixed_u8: np.ndarray,
-    m: str,
-    s: str,
-    p: str,
-    backend,
-    *,
-    scan_lib=None,
-    is_free_buf: np.ndarray | None = None,
-    selected_buf: np.ndarray | None = None,
-    ring_topology=None,
-    num_threads: int = 0,
-    quality_threshold: float = 0.5,
-    budget: int = 0,
-    inner: int = 10,
-    outer: int = 10,
-    delta: float = 1e-10,
-    alpha: float = 50.0,
-) -> tuple[np.ndarray, SmoothStats]:
-    """Fast hot path: scan once -> smooth -> check inversion once."""
-    stats = SmoothStats()
-    nv = len(coordinates)
-    ne = len(tris)
-    if nv == 0 or ne == 0:
-        return coordinates, stats
-
-    if is_free_buf is None:
-        is_free_buf = np.empty(nv, dtype=np.uint8)
-    if selected_buf is None:
-        selected_buf = np.empty(nv, dtype=np.int64)
-
-    # 1. Single quality scan to select candidate vertices
-    if scan_lib is not None:
-        n_sel = int(
-            scan_lib.mesh_select_candidates(
-                nv, coordinates, ne, tris, fixed_u8,
-                float(quality_threshold), int(budget),
-                is_free_buf, selected_buf,
+    ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
+    if isinstance(ckpt, dict) and "model" in ckpt and "config" in ckpt:
+        model_name = ckpt["config"]["model"]
+        state = {k.replace(".mlp.", "."): v for k, v in ckpt["model"].items()}
+        options = {}
+        if model_name == "edge_cnns":
+            options = dict(
+                channels=tuple(state[f"conv{i}.0.weight"].shape[0] for i in range(1, 5)),
+                fuse_width=state["fuse.0.weight"].shape[0],
+                head_widths=(state["head.0.weight"].shape[0], state["head.2.weight"].shape[0]),
             )
-        )
-        stats.selected = n_sel
-        if n_sel == 0:
-            return coordinates, stats
-        free_candidates = selected_buf[:n_sel]
+        model = MODELS[model_name](**options)
     else:
-        det, q, ok = _tri_det_and_quality(coordinates, tris)
-        positive = ok & (det > 0.0)
-        bad_tri = np.ones(ne, dtype=bool) if quality_threshold >= 1.0 else (~positive | (q < quality_threshold))
-        candidate = np.zeros(nv, dtype=bool)
-        candidate[tris[bad_tri].ravel()] = True
-        free_candidates = np.flatnonzero(candidate & (fixed_u8 == 0))
-        if budget > 0:
-            free_candidates = free_candidates[: int(budget)]
-        stats.selected = int(free_candidates.size)
-        if stats.selected == 0:
-            return coordinates, stats
-        is_free_buf.fill(0)
-        is_free_buf[free_candidates] = 1
+        state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+        model = DualMLP(coordinate_width=state["geo_mlp.0.weight"].shape[1])
 
-    # 2. Run backend on isolated FP64 work copy
-    work = coordinates.copy()
-    started = perf_counter()
-    if m in TRADITIONAL_METHODS:
-        err_buf = ct.create_string_buffer(4096)
-        status = backend.mesh_smooth(
-            nv, work, ne, tris, is_free_buf,
-            TRADITIONAL_METHODS[m], SCHEMES[s],
-            int(num_threads),
-            int(inner) if m == "prcg" else 0,
-            int(outer),
-            float(delta) if m == "prcg" else 0.0,
-            float(alpha) if m == "prcg" else 0.0,
-            err_buf, len(err_buf),
-        )
-        stats.seconds = perf_counter() - started
-        if status != 0:
-            raise RuntimeError(err_buf.value.decode("utf-8", errors="replace") or f"mesh_smooth failed ({status})")
-        stats.eligible = stats.selected
-    else:
-        from model_smoothing import run_model_smoothing
+    model.load_state_dict(state)
+    fp32 = precision == "fp32"
+    model = (model.float() if fp32 else model.double()).eval()
+    max_valence = getattr(model, "coordinate_width", 0) // 2
 
-        eligible = run_model_smoothing(
-            work, tris, free_candidates,
-            backend=backend, scheme=s, precision=p,
-            num_threads=int(num_threads), outer=int(outer),
-            ring_topology=ring_topology,
-        )
-        stats.seconds = perf_counter() - started
-        stats.eligible = int(eligible)
-        if stats.eligible == 0:
-            return coordinates, stats
+    with NamedTemporaryFile(suffix=".ts.pt", delete=False) as tmp:
+        script_path = Path(tmp.name)
+    try:
+        torch.jit.script(model).save(str(script_path))
+        return torch_smoothing.ScriptModel(str(script_path), device, fp32, max_valence)
+    finally:
+        script_path.unlink(missing_ok=True)
 
-    # 3. Single inversion check after moving vertices, then commit
-    if scan_lib is not None:
-        valid = bool(scan_lib.mesh_check_positive(nv, coordinates, work, ne, tris, is_free_buf))
-    else:
-        touches = (is_free_buf[tris[:, 0]] | is_free_buf[tris[:, 1]] | is_free_buf[tris[:, 2]]).astype(bool)
-        touched = tris[touches]
-        b_det, _, b_ok = _tri_det_and_quality(coordinates, touched)
-        guarded = touched[b_ok & (b_det > 0.0)]
-        if len(guarded) > 0:
-            a_det, _, a_ok = _tri_det_and_quality(work, guarded)
-            valid = bool(np.all(a_ok & (a_det > 0.0)))
+
+def build_csr_rings(triangles, fixed, centers):
+    """Extract CCW 1-rings in CSR layout for arbitrary vertex valences."""
+    links = defaultdict(list)
+    for a, b, c in triangles.tolist():
+        for v, left, right in ((a, b, c), (b, c, a), (c, a, b)):
+            if not fixed[v]:
+                links[v].append((left, right))
+
+    valid_centers = []
+    offsets = [0]
+    indices = []
+    for v in centers.tolist():
+        pairs = links.get(v)
+        if not pairs or len(pairs) < 3:
+            continue
+        succ = dict(pairs)
+        if len(succ) != len(pairs):
+            continue
+        ring = [min(succ)]
+        while (nxt := succ.pop(ring[-1], None)) is not None and nxt != ring[0]:
+            ring.append(nxt)
+        if nxt == ring[0] and not succ:
+            valid_centers.append(v)
+            indices.extend(ring)
+            offsets.append(len(indices))
+
+    return (
+        np.asarray(valid_centers, dtype=np.int64),
+        np.asarray(offsets, dtype=np.int64),
+        np.asarray(indices, dtype=np.int64),
+    )
+
+
+class RingTopology:
+    """Store closed, ordered rings. Zero valence marks an ineligible vertex."""
+
+    def __init__(self, triangles, fixed, max_valence):
+        links = defaultdict(list)
+        for a, b, c in triangles.tolist():
+            for v, left, right in ((a, b, c), (b, c, a), (c, a, b)):
+                if not fixed[v]:
+                    links[v].append((left, right))
+
+        self.valences = np.zeros(len(fixed), dtype=np.int64)
+        self.rings = np.zeros((len(fixed), max_valence), dtype=np.int64)
+        for v, pairs in links.items():
+            val = len(pairs)
+            if not 3 <= val <= max_valence:
+                continue
+            succ = dict(pairs)
+            if len(succ) != val:
+                continue
+            ring = [min(succ)]
+            while (nxt := succ.pop(ring[-1], None)) is not None and nxt != ring[0]:
+                ring.append(nxt)
+            if nxt == ring[0] and not succ:
+                self.valences[v] = val
+                self.rings[v, :val] = ring
+                self.rings[v, val:] = ring[0]
+
+
+def build_incidence(tris, nv):
+    """Group triangle IDs by vertex once per topology."""
+    vertices = tris.ravel()
+    counts = np.bincount(vertices, minlength=nv)
+    ends = counts.cumsum()
+    return ends - counts, counts, vertices.argsort() // 3
+
+
+def incident_triangles(tris, selected, incidence):
+    starts, counts, incident = incidence
+    lengths = counts[selected]
+    offsets = lengths.cumsum() - lengths
+    indices = np.repeat(starts[selected] - offsets, lengths) + np.arange(lengths.sum())
+    return tris[np.unique(incident[indices])]
+
+
+@dataclass
+class MeshOperations:
+    """Shared mesh operations for standalone calls and repeated Kratos moves."""
+
+    method: str = "prcg"
+    scheme: str = "gauss_seidel"
+    device: str = "cpu"
+    precision: str = "fp64"
+    num_threads: int = 0
+    quality_threshold: float = 0.5
+    budget: int = 0
+    inner: int = 10
+    outer: int = 10
+    delta: float = 1e-10
+    alpha: float = 50.0
+    weights_path: str | Path | None = None
+    library_path: str | Path | None = None
+
+    def __post_init__(self):
+        self.method = self.method.lower()
+        self.scheme = self.scheme.lower()
+        self.device = self.device.lower()
+        self.precision = self.precision.lower()
+        self.lib = _load_library(Path(self.library_path).resolve() if self.library_path else _DEFAULT_LIB)
+        if self.scheme not in SCHEMES:
+            raise ValueError(f"Unknown smoothing scheme '{self.scheme}'")
+        self.model = None
+        self.is_script_model = False
+        if self.method in TRADITIONAL_METHODS:
+            if self.device != "cpu" or self.precision != "fp64":
+                raise ValueError("Mesquite requires device='cpu', precision='fp64'")
+            if self.scheme == "jacobi" and not self.lib.mesh_smoothing_has_openmp():
+                raise RuntimeError("Traditional Jacobi requires OpenMP")
+            return
+
+        if self.method not in ({"dual_mlp", "mlp"} | SCRIPT_METHODS) or self.precision not in ("fp32", "fp64"):
+            raise ValueError(f"Unsupported model or precision: {self.method}, {self.precision}")
+        if (self.device.startswith("cuda") or self.device == "mps") and self.scheme != "jacobi":
+            raise ValueError(f"{self.device.upper()} model execution only supports scheme='jacobi'")
+        if self.device == "mps" and self.precision != "fp32":
+            raise ValueError("MPS model execution requires precision='fp32'")
+        if not self.weights_path:
+            raise ValueError(f"Model method '{self.method}' requires weights_path")
+
+        resolved = Path(self.weights_path).resolve()
+        if self.method in ("dual_mlp", "mlp") and self.device != "mps":
+            self.model = prepare_model(self.device, self.precision, resolved)
         else:
-            valid = True
+            self.model = prepare_script_model(self.device, self.precision, resolved)
+            self.is_script_model = True
 
-    if not valid:
-        stats.rejected = 1
-        return coordinates, stats
+    def bind(self, triangles, fixed, *, reuse=True):
+        """Rebuild only topology-dependent data after remeshing."""
+        self.tris = np.ascontiguousarray(triangles, dtype=np.int64)
+        self.fixed = np.ascontiguousarray(fixed, dtype=np.uint8)
+        nv = len(fixed)
+        if self.tris.ndim != 2 or self.tris.shape[1] != 3 or self.fixed.ndim != 1:
+            raise ValueError("Expected triangles [M,3] and fixed flags [N]")
+        if self.tris.size and (self.tris.min() < 0 or self.tris.max() >= nv):
+            raise ValueError("Triangle vertex index outside the bound mesh")
+        self.free = np.empty(nv, dtype=np.uint8)
+        self.selected = np.empty(nv, dtype=np.int64)
+        self.incidence = build_incidence(self.tris, nv) if reuse else None
+        self.rings = (
+            RingTopology(self.tris, self.fixed, self.model.max_valence)
+            if reuse and self.model is not None and not self.is_script_model
+            else None
+        )
 
-    moved_mask = np.any(work[free_candidates, :2] != coordinates[free_candidates, :2], axis=1)
-    stats.moved = int(moved_mask.sum())
-    if stats.moved > 0:
-        coordinates[free_candidates, :2] = work[free_candidates, :2]
-    return coordinates, stats
+    def _mesquite(self, work, active, selected):
+        error = ct.create_string_buffer(4096)
+        status = self.lib.mesh_smooth(
+            len(work), work, len(active), active, self.free,
+            TRADITIONAL_METHODS[self.method], SCHEMES[self.scheme], int(self.num_threads),
+            int(self.inner), int(self.outer), float(self.delta), float(self.alpha),
+            error, len(error),
+        )
+        if status:
+            raise RuntimeError(error.value.decode(errors="replace") or f"mesh_smooth failed ({status})")
+        return len(selected)
+
+    def _libtorch(self, work, selected):
+        torch, torch_smoothing = _load_torch_smoothing()
+        if self.num_threads > 0:
+            torch.set_num_threads(int(self.num_threads))
+
+        if self.is_script_model:
+            centers, offsets, indices = build_csr_rings(self.tris, ~self.free.astype(bool), selected)
+            if not len(centers):
+                return 0
+            coords = torch.from_numpy(work)
+            ids = torch.from_numpy(centers)
+            offs = torch.from_numpy(offsets)
+            idxs = torch.from_numpy(indices)
+            if self.scheme == "gauss_seidel":
+                torch_smoothing.run_script_gauss_seidel_cpu(self.model, coords, ids, offs, idxs, int(self.outer))
+            else:
+                if self.incidence is None:
+                    self.incidence = build_incidence(self.tris, len(work))
+                adjacent = incident_triangles(self.tris, centers, self.incidence)
+                torch_smoothing.run_script_jacobi(
+                    self.model, coords, ids, offs, idxs, torch.from_numpy(adjacent), int(self.outer)
+                )
+            return len(centers)
+
+        rings = self.rings or RingTopology(self.tris, ~self.free.astype(bool), self.model.max_valence)
+        centers = selected[rings.valences[selected] > 0]
+        if not len(centers):
+            return 0
+
+        coords = torch.from_numpy(work)
+        ids = torch.from_numpy(centers)
+        ring_ids = torch.from_numpy(rings.rings[centers])
+        degrees = torch.from_numpy(rings.valences[centers])
+        if self.scheme == "gauss_seidel":
+            torch_smoothing.run_gauss_seidel_cpu(self.model, coords, ids, ring_ids, degrees, int(self.outer))
+        else:
+            if self.incidence is None:
+                self.incidence = build_incidence(self.tris, len(work))
+            adjacent = incident_triangles(self.tris, centers, self.incidence)
+            torch_smoothing.run_jacobi(
+                self.model, coords, ids, ring_ids, degrees, torch.from_numpy(adjacent), int(self.outer)
+            )
+        return len(centers)
+
+    def apply(self, coordinates, *, output_dtype=np.float64):
+        """Select, solve on a copy, validate and commit only accepted XY updates."""
+        if coordinates.shape != (len(self.fixed), 3):
+            raise ValueError("MeshOperations.apply requires coordinates [N,3] for the bound mesh")
+        stats = SmoothStats()
+        nv, ne = len(coordinates), len(self.tris)
+        stats.selected = self.lib.mesh_select_candidates(
+            nv, coordinates, ne, self.tris, self.fixed, float(self.quality_threshold),
+            int(self.budget), self.free, self.selected,
+        )
+        if not stats.selected:
+            return stats
+
+        selected = self.selected[:stats.selected]
+        if self.quality_threshold >= 1.0:
+            counts = self.incidence[1] if self.incidence is not None else np.bincount(self.tris.ravel(), minlength=nv)
+            selected = selected[counts[selected] > 0]
+            if not len(selected):
+                return stats
+        active = self.tris
+        if self.incidence is not None and len(selected) * 512 < ne:
+            active = incident_triangles(self.tris, selected, self.incidence)
+
+        work = coordinates.copy()
+        started = perf_counter()
+        if self.model is None:
+            stats.eligible = self._mesquite(work, active, selected)
+        else:
+            stats.eligible = self._libtorch(work, selected)
+        stats.seconds = perf_counter() - started
+        if not stats.eligible:
+            return stats
+
+        if output_dtype != np.float64:
+            work[selected, :2] = work[selected, :2].astype(output_dtype)
+        if not self.lib.mesh_check_commit(nv, coordinates, work, len(active), active, self.free):
+            stats.rejected = 1
+            return stats
+        stats.moved = int(np.any(work[selected, :2] != coordinates[selected, :2], axis=1).sum())
+        if stats.moved:
+            coordinates[selected, :2] = work[selected, :2]
+        return stats
 
 
 def smooth(
@@ -259,45 +393,20 @@ def smooth(
     triangles: np.ndarray,
     fixed: np.ndarray,
     method: str = "prcg",
-    *,
-    scheme: str = "gauss_seidel",
-    device: str = "cpu",
-    precision: str = "fp64",
-    num_threads: int = 0,
-    quality_threshold: float = 0.5,
-    budget: int = 0,
-    inner: int = 10,
-    outer: int = 10,
-    delta: float = 1e-10,
-    alpha: float = 50.0,
-    weights_path: str | Path | None = None,
-    library_path: str | Path | None = None,
+    **options,
 ) -> tuple[np.ndarray, SmoothStats]:
-    """Standalone entry point: smooth a 2D planar triangle mesh in place."""
-    m, s, d, p = method.lower(), scheme.lower(), device.lower(), precision.lower()
-    backend = prepare_backend(m, s, d, p, weights_path=weights_path, library_path=library_path)
-    scan_lib = backend if m in TRADITIONAL_METHODS else try_load_library(library_path)
+    """Smooth a 2D mesh in place using the same options as MeshOperations."""
+    if coordinates.ndim != 2 or coordinates.shape[1] not in (2, 3) or coordinates.dtype.kind != "f":
+        raise ValueError("Expected floating-point coordinates [N,2] or [N,3]")
+    ops = MeshOperations(method=method, **options)
+    ops.bind(triangles, fixed, reuse=False)
 
-    nv = len(coordinates)
-    tris = np.ascontiguousarray(triangles, dtype=np.int64)
-    fixed_u8 = np.ascontiguousarray(fixed, dtype=np.uint8)
+    in_place = coordinates.dtype == np.float64 and coordinates.shape[1] == 3 and coordinates.flags["C_CONTIGUOUS"]
+    coords3 = coordinates if in_place else np.zeros((len(coordinates), 3), dtype=np.float64)
+    if not in_place:
+        coords3[:, : coordinates.shape[1]] = coordinates
 
-    if coordinates.dtype == np.float64 and coordinates.shape[1] == 3 and coordinates.flags["C_CONTIGUOUS"]:
-        return _smooth_prepared(
-            coordinates, tris, fixed_u8, m, s, p, backend,
-            scan_lib=scan_lib, num_threads=num_threads,
-            quality_threshold=quality_threshold, budget=budget,
-            inner=inner, outer=outer, delta=delta, alpha=alpha,
-        )
-
-    coords3 = np.zeros((nv, 3), dtype=np.float64)
-    coords3[:, : coordinates.shape[1]] = coordinates
-    _, stats = _smooth_prepared(
-        coords3, tris, fixed_u8, m, s, p, backend,
-        scan_lib=scan_lib, num_threads=num_threads,
-        quality_threshold=quality_threshold, budget=budget,
-        inner=inner, outer=outer, delta=delta, alpha=alpha,
-    )
-    if stats.moved > 0 and not stats.rejected:
-        coordinates[:, :2] = coords3[:, :2].astype(coordinates.dtype, copy=False)
+    stats = ops.apply(coords3, output_dtype=coordinates.dtype)
+    if not in_place and stats.moved:
+        coordinates[:, :2] = coords3[:, :2]
     return coordinates, stats

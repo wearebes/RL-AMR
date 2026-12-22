@@ -17,7 +17,30 @@ python -m evaluation.evaluate bumps --config /path/to/evaluation.yaml
 ```
 ## Mesh smoothing/optimization
 
-### Build the native smoothing library (Linux or WSL)
+Both `smooth()` and the Kratos `MoveMesh` plugin call `MeshOperations` in
+`Mesh_smoothing/Optimization/smoothing.py`. Bind a mesh once, then apply
+smoothing whenever its coordinates change.
+
+```python
+from smoothing import MeshOperations
+
+ops = MeshOperations(method="prcg", scheme="gauss_seidel")
+ops.bind(triangles, fixed)
+stats = ops.apply(coordinates)
+```
+
+Add `Mesh_smoothing/Optimization` to the Python import path for this example.
+Use contiguous FP64 coordinates of shape `[N, 3]` and zero-based triangle indices.
+Call `bind` again when connectivity or fixed nodes change. The selected solver
+and any loaded model remain available across remeshing.
+
+The shared operations select candidates, call Mesquite (`prcg`, `smart_laplacian`)
+or LibTorch (`dual_mlp` with `weights_path`), check for new inversions and commit
+accepted positions. Each backend controls its own iteration and local acceptance rules.
+
+### Build the native smoothing libraries (Linux or WSL)
+
+Activate the FSI environment below first. CMake uses its PyTorch installation for LibTorch.
 
 ```bash
 (
@@ -31,8 +54,8 @@ python -m evaluation.evaluate bumps --config /path/to/evaluation.yaml
   make SHELL=/bin/bash -j4
   make SHELL=/bin/bash install
 ) &&
-cmake -S Mesh_smoothing/Optimization -B Mesh_smoothing/Optimization/build-mesquite &&
-cmake --build Mesh_smoothing/Optimization/build-mesquite -j4
+cmake -S Mesh_smoothing/Optimization -B build/native -DPython3_EXECUTABLE="$(command -v python)" &&
+cmake --build build/native -j4
 ```
 
 ### Python environment for the FSI workflow

@@ -1,4 +1,4 @@
-"""Standard Kratos AnalysisStage for N-body rigid-disc ALE FSI with native Kratos MMG remeshing."""
+"""Standard Kratos AnalysisStage for N-body rigid-disc ALE FSI with Gmsh remeshing."""
 import copy
 import json
 import math
@@ -11,14 +11,20 @@ import KratosMultiphysics as K
 from KratosMultiphysics.analysis_stage import AnalysisStage
 import KratosMultiphysics.FSIApplication as FSI
 import KratosMultiphysics.MeshMovingApplication as KMM
-import KratosMultiphysics.MeshingApplication as KMesh
+import KratosMultiphysics.MappingApplication  # noqa: F401
 from KratosMultiphysics.FluidDynamicsApplication.fluid_dynamics_analysis import FluidDynamicsAnalysis
 from KratosMultiphysics.CoSimulationApplication.solver_wrappers.rigid_body.rigid_body_solver import RigidBodySolver
 
-
-def extract_unique_edges(triangles: np.ndarray) -> np.ndarray:
-    edges = np.vstack([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]])
-    return np.unique(np.sort(edges, axis=1), axis=0)
+from .gmsh_remesh import (
+    compute_target_size,
+    extract_unique_edges,
+    generate_mesh,
+    get_step_var,
+    populate_fluid,
+    transfer_fluid_history,
+    triangle_jacobian_and_gamma,
+    triangle_min_jacobian,
+)
 
 
 def fit_circle_2d(xy: np.ndarray) -> tuple[float, float, float]:
@@ -28,34 +34,6 @@ def fit_circle_2d(xy: np.ndarray) -> tuple[float, float, float]:
     xc, yc = float(c[0]), float(c[1])
     r = math.sqrt(max(float(c[2]) + xc * xc + yc * yc, 0.0))
     return xc, yc, r
-
-
-def triangle_min_jacobian(points: np.ndarray, triangles: np.ndarray) -> float:
-    """Return minimum signed Jacobian (2 * signed area) for 2D XY triangles."""
-    p0 = points[triangles[:, 0], :2]
-    p1 = points[triangles[:, 1], :2]
-    p2 = points[triangles[:, 2], :2]
-    det = (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
-    return float(det.min())
-
-
-def triangle_jacobian_and_gamma(points: np.ndarray, triangles: np.ndarray) -> tuple[float, float]:
-    """Return (min signed Jacobian, max Verdict radius ratio R / (2r)) for 2D XY triangles."""
-    p0 = points[triangles[:, 0], :2]
-    p1 = points[triangles[:, 1], :2]
-    p2 = points[triangles[:, 2], :2]
-    e01 = p1 - p0
-    e12 = p2 - p1
-    e20 = p0 - p2
-    det = e01[:, 0] * (p2[:, 1] - p0[:, 1]) - e01[:, 1] * (p2[:, 0] - p0[:, 0])
-    min_j = float(det.min())
-    if min_j <= 0.0:
-        return min_j, float("inf")
-    l0 = np.hypot(e01[:, 0], e01[:, 1])
-    l1 = np.hypot(e12[:, 0], e12[:, 1])
-    l2 = np.hypot(e20[:, 0], e20[:, 1])
-    gamma = (l0 * l1 * l2 * (l0 + l1 + l2)) / (4.0 * det * det)
-    return min_j, float(gamma.max())
 
 
 def compute_repulsion_forces(
@@ -125,6 +103,20 @@ def compute_repulsion_forces(
     return forces, min_pair_gap, max_pair_force
 
 
+class _RemeshedFluidStage(FluidDynamicsAnalysis):
+    def _CreateProcesses(self, parameter_name, initialization_order):
+        # Kratos VTK otherwise deletes earlier steps when the fluid stage restarts.
+        if parameter_name != "output_processes":
+            return super()._CreateProcesses(parameter_name, initialization_order)
+        info = self._GetSolver().GetComputingModelPart().ProcessInfo
+        restarted = info[K.IS_RESTARTED]
+        info[K.IS_RESTARTED] = True
+        try:
+            return super()._CreateProcesses(parameter_name, initialization_order)
+        finally:
+            info[K.IS_RESTARTED] = restarted
+
+
 class _SolverProxy:
     """Thin solver proxy exposing .mesh_solver to match Kratos FsiAnalysis interface."""
 
@@ -140,7 +132,7 @@ class _SolverProxy:
 
 
 class RigidFsiAnalysis(AnalysisStage):
-    """Kratos AnalysisStage coupling Monolithic ALE fluid with N rigid bodies and Kratos MMG remeshing."""
+    """Kratos AnalysisStage coupling Monolithic ALE fluid with N rigid bodies and Gmsh remeshing."""
 
     _HISTORY_VAR_NAMES = (
         "VELOCITY",
@@ -229,9 +221,10 @@ class RigidFsiAnalysis(AnalysisStage):
             result.append((rho, thick))
         return result
 
-    def _build_fluid_stage(self, mdpa_stem: str, t0: float, step0: int):
+    def _build_fluid_stage(self, t0: float, step0: int, mesh=None):
         f_cfg = copy.deepcopy(self.f_settings)
-        f_cfg["model_import_settings"]["input_filename"] = str(mdpa_stem)
+        if mesh is not None:
+            f_cfg["model_import_settings"]["input_type"] = "use_input_model_part"
         ale_solver = dict(
             solver_type="ale_fluid",
             ale_boundary_parts=[b["sub_model_part_name"] for b in self.st_settings["bodies"]],
@@ -257,9 +250,15 @@ class RigidFsiAnalysis(AnalysisStage):
             output_processes=copy.deepcopy(self.cfg.get("output_processes", {})),
         )
         model = K.Model()
-        stage = FluidDynamicsAnalysis(model, K.Parameters(json.dumps(params)))
-        stage.Initialize()
+        stage_cls = FluidDynamicsAnalysis if mesh is None else _RemeshedFluidStage
+        stage = stage_cls(model, K.Parameters(json.dumps(params)))
         mp = model["FluidModelPart"]
+        mp.ProcessInfo[K.TIME] = float(t0)
+        mp.ProcessInfo[K.STEP] = int(step0)
+        mp.ProcessInfo[K.DELTA_TIME] = self.dt
+        if mesh is not None:
+            populate_fluid(mp, mesh)
+        stage.Initialize()
         mp.ProcessInfo[K.TIME] = float(t0)
         mp.ProcessInfo[K.STEP] = int(step0)
         mp.ProcessInfo[K.DELTA_TIME] = self.dt
@@ -326,24 +325,25 @@ class RigidFsiAnalysis(AnalysisStage):
         return rb_model, solver
 
     def _refresh_topology_cache(self, fluid_mp):
-        node_ids = [n.Id for n in fluid_mp.Nodes]
-        id2idx = {nid: i for i, nid in enumerate(node_ids)}
+        id2idx = {node.Id: i for i, node in enumerate(fluid_mp.Nodes)}
         self.triangles = np.array(
-            [[id2idx[n.Id] for n in e.GetGeometry()] for e in fluid_mp.Elements],
+            [[id2idx[n.Id] for n in e.GetNodes()] for e in fluid_mp.Elements],
             dtype=np.int64,
         )
+        self.smoothing_topology = (fluid_mp, self.triangles)
         self.unique_edges = extract_unique_edges(self.triangles)
+        self.edge_counts = np.bincount(self.unique_edges.ravel(), minlength=len(id2idx))
         self._solver.mesh_solver = self.f_stage._GetSolver().GetMeshMotionSolver()
         smoother = getattr(self, "smoother", None)
         if smoother is not None:
             smoother.detach()
             if smoother.settings.get("enable", False):
-                smoother.bind(self._solver.mesh_solver)
+                smoother.bind(self._solver.mesh_solver, self.smoothing_topology)
 
     def Initialize(self):
         init_stem = self.f_settings["model_import_settings"]["input_filename"]
         header_sizing = self._parse_mdpa_header_sizing(init_stem)
-        self.f_model, self.f_stage = self._build_fluid_stage(init_stem, self.start_time, 0)
+        self.f_model, self.f_stage = self._build_fluid_stage(self.start_time, 0)
         fluid_mp = self.f_model["FluidModelPart"]
         self._refresh_topology_cache(fluid_mp)
 
@@ -427,13 +427,6 @@ class RigidFsiAnalysis(AnalysisStage):
     def _velocities(self, fluid_mp) -> np.ndarray:
         return np.asarray(self.vu.GetSolutionStepValuesVector(fluid_mp.Nodes, K.VELOCITY, 0, 3), dtype=np.float64).reshape(-1, 3)
 
-    def _get_step_var(self, nodes, var, slot: int):
-        return (
-            self.vu.GetSolutionStepValuesVector(nodes, var, slot)
-            if isinstance(var, K.DoubleVariable)
-            else self.vu.GetSolutionStepValuesVector(nodes, var, slot, 3)
-        )
-
     def _snapshot(self, fluid_mp):
         """Save accepted coordinates and ONLY the oldest buffer slot overwritten by AdvanceInTime."""
         nodes = fluid_mp.Nodes
@@ -443,7 +436,7 @@ class RigidFsiAnalysis(AnalysisStage):
         for name in self._HISTORY_VAR_NAMES:
             var = getattr(K, name, None)
             if var is not None and fluid_mp.HasNodalSolutionStepVariable(var):
-                oldest[var] = self._get_step_var(nodes, var, last_slot)
+                oldest[var] = get_step_var(self.vu, nodes, var, last_slot)
         return pos, oldest
 
     def _restore(self, fluid_mp, snap):
@@ -454,240 +447,36 @@ class RigidFsiAnalysis(AnalysisStage):
         self.vu.SetCurrentPositionsVector(nodes, pos)
         for var, saved_last in oldest.items():
             for b in range(buf - 1):
-                self.vu.SetSolutionStepValuesVector(nodes, var, self._get_step_var(nodes, var, b + 1), b)
+                self.vu.SetSolutionStepValuesVector(nodes, var, get_step_var(self.vu, nodes, var, b + 1), b)
             self.vu.SetSolutionStepValuesVector(nodes, var, saved_last, buf - 1)
 
-    def _target_size(self, pts: np.ndarray, vels: np.ndarray, centers: list[tuple[float, float]]) -> np.ndarray:
-        cfg = self.remesh_cfg
-        h_min, h_max = float(cfg["h_min"]), float(cfg["h_max"])
-        n_d = float(cfg.get("gap_cells_N_D", 3))
-        xy, tris, edges = pts[:, :2], self.triangles, self.unique_edges
+    def _edge_lengths(self, pts):
+        xy = pts[:, :2]
+        a, b = self.unique_edges.T
+        return np.linalg.norm(xy[b] - xy[a], axis=1)
 
-        if cfg.get("enable_flow_refinement", True):
-            p0, p1, p2 = xy[tris[:, 0]], xy[tris[:, 1]], xy[tris[:, 2]]
-            det = (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
-            area = 0.5 * np.abs(det)
-            bx = np.stack([p1[:, 1] - p2[:, 1], p2[:, 1] - p0[:, 1], p0[:, 1] - p1[:, 1]], axis=1) / det[:, None]
-            by = np.stack([p2[:, 0] - p1[:, 0], p0[:, 0] - p2[:, 0], p1[:, 0] - p0[:, 0]], axis=1) / det[:, None]
-            ux, uy = vels[tris, 0], vels[tris, 1]
-            eg = np.sqrt((ux * bx).sum(1) ** 2 + (ux * by).sum(1) ** 2 + (uy * bx).sum(1) ** 2 + (uy * by).sum(1) ** 2)
-            num, den = np.zeros(len(pts)), np.zeros(len(pts))
-            for k in range(3):
-                np.add.at(num, tris[:, k], area * eg)
-                np.add.at(den, tris[:, k], area)
-            grad_u = np.where(den > 0.0, num / den, 0.0)
-            ratio = np.clip(1.0 - grad_u / float(cfg.get("grad_u_hmin", 100.0)), 0.0, 1.0)
-            h_new = h_min + (h_max - h_min) * (ratio * ratio)
-        else:
-            h_new = np.full(len(pts), h_max, dtype=np.float64)
-
-        dists = []
-        for idx, d in enumerate(self.discs):
-            xc, yc = float(centers[idx][0]), float(centers[idx][1])
-            r = d["radius"]
-            dist_i = np.maximum(np.hypot(xy[:, 0] - xc, xy[:, 1] - yc) - r, 0.0)
-            dists.append((xc, yc, r, dist_i))
-            h_curv = (2.0 * math.pi * r) / float(d["n_kappa"])
-            h_new[dist_i < 0.5 * h_min] = np.minimum(h_new[dist_i < 0.5 * h_min], h_curv)
-            for d_gap, mask in (
-                (xc - r, xy[:, 0] <= xc),
-                (self.width - xc - r, xy[:, 0] >= xc),
-                (yc - r, xy[:, 1] <= yc),
-                (self.height - yc - r, xy[:, 1] >= yc),
-            ):
-                if d_gap > 0.0:
-                    zone = mask & (dist_i <= max(d_gap, 2.0 * r))
-                    h_new[zone] = np.minimum(h_new[zone], d_gap / n_d)
-
-        for i in range(len(dists)):
-            xi, yi, ri, dist_i = dists[i]
-            for j in range(i + 1, len(dists)):
-                xj, yj, rj, dist_j = dists[j]
-                d_ij = math.hypot(xi - xj, yi - yj) - (ri + rj)
-                if d_ij > 0.0:
-                    zone = (dist_i + dist_j) <= d_ij + max(d_ij, min(ri, rj))
-                    h_new[zone] = np.minimum(h_new[zone], d_ij / n_d)
-
-        h_new = np.clip(h_new, h_min, h_max)
-        step_inc = (float(cfg.get("gradation_value", 1.25)) - 1.0) * np.linalg.norm(
-            xy[edges[:, 1]] - xy[edges[:, 0]], axis=1
-        )
-        for _ in range(16):
-            ha, hb = h_new[edges[:, 0]], h_new[edges[:, 1]]
-            m_ab, m_ba = hb > ha + step_inc, ha > hb + step_inc
-            if not (np.any(m_ab) or np.any(m_ba)):
-                break
-            if np.any(m_ab):
-                np.minimum.at(h_new, edges[m_ab, 1], ha[m_ab] + step_inc[m_ab])
-            if np.any(m_ba):
-                np.minimum.at(h_new, edges[m_ba, 0], hb[m_ba] + step_inc[m_ba])
-        return np.clip(h_new, h_min, h_max)
-
-    @staticmethod
-    def _sync_submodelpart_nodes(src_mp, dst_mp):
-        """Ensure dst_mp contains the exact same node set as src_mp without breaking C++ references."""
-        src_ids = {n.Id for n in src_mp.Nodes}
-        dst_ids = {n.Id for n in dst_mp.Nodes}
-        missing = sorted(src_ids - dst_ids)
-        if missing:
-            dst_mp.AddNodes(missing)
-        extra = dst_ids - src_ids
-        if extra:
-            for node in dst_mp.Nodes:
-                node.Set(K.TO_ERASE, node.Id in extra)
-            dst_mp.RemoveNodes(K.TO_ERASE)
-            K.VariableUtils().ResetFlag(K.TO_ERASE, dst_mp.Nodes)
-
-    def _do_remesh(
-        self,
-        centers: list[tuple[float, float]],
-        angles: list[float],
-        vels: np.ndarray,
-        precomputed=None,
-    ):
-        """In-place 2D ALE remeshing using Kratos MeshingApplication.MmgProcess2D."""
+    def _do_remesh(self, centers, angles, vels, precomputed=None):
         t0 = time.perf_counter()
-        fluid_mp = self.f_model["FluidModelPart"]
-
-        smoother = getattr(self, "smoother", None)
-        if smoother is not None:
-            smoother.detach()
-
-        if precomputed is not None:
-            _, h_target = precomputed
-        else:
-            pts = self._coords(fluid_mp)
-            h_target = self._target_size(pts, self._velocities(fluid_mp), centers)
-
-        # 1. Assign isotropic METRIC_TENSOR_2D = [1/h^2, 1/h^2, 0.0] (Voigt XX, YY, XY)
-        inv_h2 = 1.0 / np.maximum(h_target, 1e-12) ** 2
-        for i, node in enumerate(fluid_mp.Nodes):
-            val = float(inv_h2[i])
-            node.SetValue(KMesh.METRIC_TENSOR_2D, [val, val, 0.0])
-
-        # Protect PressurePin_TopCorner node from being deleted/moved by MMG
-        if fluid_mp.HasSubModelPart("PressurePin_TopCorner"):
-            pin_mp = fluid_mp.GetSubModelPart("PressurePin_TopCorner")
-            self.vu.SetFlag(K.BLOCKED, True, pin_mp.Nodes)
-
-        # 2. Run native Kratos MmgProcess2D (Eulerian reads deformed coords & cleans duplicate conds;
-        #    use_mapper_if_available=False uses NodalValuesInterpolationProcess for all buffer slots).
-        h_min = float(self.remesh_cfg["h_min"])
-        h_max = float(self.remesh_cfg["h_max"])
-        hausdorff = float(self.remesh_cfg.get("hausdorff_value", 0.05 * h_min))
-        mmg_params = K.Parameters(
-            json.dumps(
-                {
-                    "filename": "mmg_remesh",
-                    "framework": "Eulerian",
-                    "discretization_type": "Standard",
-                    "force_sizes": {
-                        "force_min": True,
-                        "minimal_size": h_min,
-                        "force_max": True,
-                        "maximal_size": h_max,
-                    },
-                    "advanced_parameters": {
-                        "force_hausdorff_value": True,
-                        "hausdorff_value": hausdorff,
-                        "force_gradation_value": True,
-                        "gradation_value": float(self.remesh_cfg.get("gradation_value", 1.25)),
-                        "no_move_mesh": False,
-                        "no_surf_mesh": False,
-                        "no_insert_mesh": False,
-                        "no_swap_mesh": False,
-                    },
-                    "preserve_flags": True,
-                    "interpolate_nodal_values": True,
-                    "interpolate_non_historical": False,
-                    "use_mapper_if_available": False,
-                    "extrapolate_contour_values": True,
-                    "save_external_files": False,
-                    "save_colors_files": False,
-                    "save_mdpa_file": False,
-                    "initialize_entities": True,
-                    "echo_level": int(self.remesh_cfg.get("echo_level", 0)),
-                }
+        old = self.f_model["FluidModelPart"]
+        if precomputed is None:
+            pts = self._coords(old)
+            sizes = compute_target_size(
+                pts, self._velocities(old), self.triangles, self.unique_edges,
+                self.discs, centers, self.width, self.height, self.remesh_cfg,
             )
-        )
-        mmg_proc = KMesh.MmgProcess2D(fluid_mp, mmg_params)
-        mmg_proc.Execute()
-
-        # 3. Project disc boundary nodes strictly onto analytical circles (updating X, Y and X0, Y0)
-        for idx, d in enumerate(self.discs):
-            disc_mp = fluid_mp.GetSubModelPart(d["sub_name"])
-            cx, cy = float(centers[idx][0]), float(centers[idx][1])
-            r = float(d["radius"])
-            for node in disc_mp.Nodes:
-                dx = node.X - cx
-                dy = node.Y - cy
-                dist = math.hypot(dx, dy)
-                if dist > 1e-15:
-                    nx = cx + r * (dx / dist)
-                    ny = cy + r * (dy / dist)
-                    node.X = nx
-                    node.Y = ny
-                    node.X0 = nx
-                    node.Y0 = ny
-
-        # 4. Sync SubModelParts that only hold nodes (no conditions) and computational submodelpart
+        else:
+            pts, sizes = precomputed
+        mesh = generate_mesh(self.width, self.height, self.discs, centers,
+                             pts, self.triangles, sizes, self.remesh_cfg)
+        if triangle_min_jacobian(mesh[0], mesh[1] - 1) <= 0:
+            raise RuntimeError("Gmsh produced inverted fluid elements")
+        model, stage = self._build_fluid_stage(old.ProcessInfo[K.TIME], old.ProcessInfo[K.STEP], mesh)
+        fluid_mp = model["FluidModelPart"]
+        transfer_fluid_history(self.vu, old, fluid_mp, self._HISTORY_VAR_NAMES)
         wall_mp = fluid_mp.GetSubModelPart("NoSlip2D_OuterWalls")
-        if fluid_mp.HasSubModelPart("ALEMeshDisplacementBC2D_OuterWalls"):
-            self._sync_submodelpart_nodes(wall_mp, fluid_mp.GetSubModelPart("ALEMeshDisplacementBC2D_OuterWalls"))
-        for d in self.discs:
-            if d["ale_name"] != d["sub_name"] and fluid_mp.HasSubModelPart(d["ale_name"]):
-                self._sync_submodelpart_nodes(
-                    fluid_mp.GetSubModelPart(d["sub_name"]),
-                    fluid_mp.GetSubModelPart(d["ale_name"]),
-                )
-        if fluid_mp.HasSubModelPart("PressurePin_TopCorner"):
-            pin_mp = fluid_mp.GetSubModelPart("PressurePin_TopCorner")
-            if pin_mp.NumberOfNodes() == 0:
-                pts_all = self._coords(fluid_mp)
-                node_ids_all = [n.Id for n in fluid_mp.Nodes]
-                pin_idx = int(np.argmin(np.hypot(pts_all[:, 0], pts_all[:, 1] - self.height)))
-                pin_mp.AddNodes([node_ids_all[pin_idx]])
-            self.vu.SetFlag(K.BLOCKED, True, pin_mp.Nodes)
-
-        # Ensure fluid_computational_model_part and Parts_Fluid contain all remeshed entities
-        for smp_name in ("Parts_Fluid", "fluid_computational_model_part"):
-            if fluid_mp.HasSubModelPart(smp_name):
-                smp = fluid_mp.GetSubModelPart(smp_name)
-                if smp.NumberOfNodes() != fluid_mp.NumberOfNodes():
-                    missing_n = list({n.Id for n in fluid_mp.Nodes} - {n.Id for n in smp.Nodes})
-                    if missing_n:
-                        smp.AddNodes(missing_n)
-                if smp.NumberOfElements() != fluid_mp.NumberOfElements():
-                    missing_e = list({e.Id for e in fluid_mp.Elements} - {e.Id for e in smp.Elements})
-                    if missing_e:
-                        smp.AddElements(missing_e)
-                if smp_name == "fluid_computational_model_part" and smp.NumberOfConditions() != fluid_mp.NumberOfConditions():
-                    missing_c = list({c.Id for c in fluid_mp.Conditions} - {c.Id for c in smp.Conditions})
-                    if missing_c:
-                        smp.AddConditions(missing_c)
-
-        # 5. Reset ALE MESH_DISPLACEMENT to 0 and restore constant fluid properties across all buffer slots
-        nodes = fluid_mp.Nodes
         buf = fluid_mp.GetBufferSize()
-        n_new = fluid_mp.NumberOfNodes()
-        zeros3 = K.Vector(np.zeros(3 * n_new))
-        rho_v = K.Vector(np.full(n_new, self.fluid_density))
-        visc_v = K.Vector(np.full(n_new, self.fluid_viscosity))
-        bf = np.zeros((n_new, 3))
-        bf[:, 1] = self.g_y
-        bf_v = K.Vector(bf.ravel())
-        for b in range(buf):
-            self.vu.SetSolutionStepValuesVector(nodes, K.MESH_DISPLACEMENT, zeros3, b)
-            self.vu.SetSolutionStepValuesVector(nodes, K.DENSITY, rho_v, b)
-            self.vu.SetSolutionStepValuesVector(nodes, K.VISCOSITY, visc_v, b)
-            self.vu.SetSolutionStepValuesVector(nodes, K.BODY_FORCE, bf_v, b)
 
-        # 6. Re-apply Kratos BC processes (MmgProcess frees all DOFs on newly created nodes)
-        for proc in self.f_stage._GetListOfProcesses():
-            proc.ExecuteInitialize()
-            proc.ExecuteInitializeSolutionStep()
-
-        # 7. Enforce exact no-slip wall and rigid-body disc velocities
+        # Enforce exact no-slip wall and rigid-body disc velocities
         w_zeros = K.Vector(np.zeros(3 * wall_mp.NumberOfNodes()))
         has_macc = fluid_mp.HasNodalSolutionStepVariable(K.MESH_ACCELERATION)
         for b in range(buf):
@@ -708,16 +497,10 @@ class RigidFsiAnalysis(AnalysisStage):
             self.vu.SetSolutionStepValuesVector(disc_mp.Nodes, K.VELOCITY, dv_vec, 0)
             self.vu.SetSolutionStepValuesVector(disc_mp.Nodes, K.MESH_VELOCITY, dv_vec, 0)
 
-        # 8. Rebuild MeshMoving strategy (new StructuralMeshMovingElement mesh) & clear Fluid strategy
-        ale_solver = self.f_stage._GetSolver()
-        mesh_solver = ale_solver.GetMeshMotionSolver()
-        fluid_sub = ale_solver.GetFluidSolver()
-        if hasattr(mesh_solver, "_mesh_motion_solving_strategy"):
-            del mesh_solver._mesh_motion_solving_strategy
-        mesh_solver.Initialize()
-        fluid_sub.Clear()
-
-        # 9. Refresh topology cache and rebind KratosMeshSmoother
+        if getattr(self, "smoother", None) is not None:
+            self.smoother.detach()
+        self._destroy_fluid_stage(self.f_stage, self.f_model)
+        self.f_model, self.f_stage = model, stage
         self._refresh_topology_cache(fluid_mp)
         self.ref_centers = list(centers)
         self.ref_angles = list(angles)
@@ -898,17 +681,18 @@ class RigidFsiAnalysis(AnalysisStage):
         ]
         angles = [float(self.curr_disp[i, 2]) for i in range(len(self.discs))]
         vels = self._velocities(fluid_mp)
-        h_target = self._target_size(pts, vels, centers)
+        elen = self._edge_lengths(pts)
+        h_target = compute_target_size(
+            pts, vels, self.triangles, self.unique_edges,
+            self.discs, centers, self.width, self.height, self.remesh_cfg, elen,
+        )
 
         trig_s = False
         if not quality_only:
             edges = self.unique_edges
-            elen = np.linalg.norm(pts[edges[:, 1], :2] - pts[edges[:, 0], :2], axis=1)
-            h_sum, h_cnt = np.zeros(len(pts)), np.zeros(len(pts), dtype=np.int64)
+            h_sum, h_cnt = np.zeros(len(pts)), self.edge_counts
             np.add.at(h_sum, edges[:, 0], elen)
             np.add.at(h_sum, edges[:, 1], elen)
-            np.add.at(h_cnt, edges[:, 0], 1)
-            np.add.at(h_cnt, edges[:, 1], 1)
             h_n = np.where(h_cnt > 0, h_sum / h_cnt, 0.0)
             with np.errstate(divide="ignore", invalid="ignore"):
                 r_up = np.where(h_n > 0.0, h_target / h_n, 1.0)
