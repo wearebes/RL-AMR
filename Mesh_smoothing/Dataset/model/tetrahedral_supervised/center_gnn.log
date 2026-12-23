@@ -1,0 +1,24 @@
+tet_center_gnn 13507 parameters on mps
+epoch 1 lr 3.000e-05 train 0.0077606 val 0.0065814
+epoch 2 lr 1.650e-04 train 0.0053097 val 0.0042744
+epoch 3 lr 3.000e-04 train 0.0042400 val 0.0041525
+epoch 4 lr 2.975e-04 train 0.0041733 val 0.0040769
+epoch 5 lr 2.899e-04 train 0.0041297 val 0.0040609
+epoch 6 lr 2.776e-04 train 0.0041134 val 0.0040959
+epoch 7 lr 2.610e-04 train 0.0041056 val 0.0040268
+epoch 8 lr 2.406e-04 train 0.0040831 val 0.0040760
+epoch 9 lr 2.171e-04 train 0.0040677 val 0.0040131
+epoch 10 lr 1.914e-04 train 0.0040601 val 0.0040095
+epoch 11 lr 1.643e-04 train 0.0040487 val 0.0040116
+epoch 12 lr 1.367e-04 train 0.0040383 val 0.0039977
+epoch 13 lr 1.096e-04 train 0.0040322 val 0.0039831
+epoch 14 lr 8.386e-05 train 0.0040201 val 0.0039823
+epoch 15 lr 6.041e-05 train 0.0040165 val 0.0039687
+epoch 16 lr 4.002e-05 train 0.0040101 val 0.0039637
+epoch 17 lr 2.339e-05 train 0.0040064 val 0.0039691
+epoch 18 lr 1.110e-05 train 0.0040037 val 0.0039626
+epoch 19 lr 3.546e-06 train 0.0040024 val 0.0039599
+epoch 20 lr 1.000e-06 train 0.0040016 val 0.0039601
+Best epoch 19, validation Normalized MSE 0.0039599
+Matplotlib is building the font cache; this may take a moment.
+Saved loss plot to Mesh_smoothing/model/../Dataset/model/tetrahedral_supervised/Tet_Center_GNN/loss.png

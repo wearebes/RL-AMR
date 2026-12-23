@@ -36,7 +36,7 @@ if str(MESH_SMOOTHING_DIR) not in sys.path:
     sys.path.insert(0, str(MESH_SMOOTHING_DIR))
 
 from Common.run_kratos import KratosMeshSmoother  # noqa: E402
-from beam_motion import compute_beam_trajectory  # noqa: E402
+from Mesh_smoothing.Simulation.Loading_levels.beam_motion import compute_beam_trajectory  # noqa: E402
 
 DEFAULT_FLUID_MDPA = FSI2_DIR / "fsi_turek_FSI2_Fluid"
 DEFAULT_STRUCT_MDPA = FSI2_DIR / "fsi_turek_FSI2_Structural"

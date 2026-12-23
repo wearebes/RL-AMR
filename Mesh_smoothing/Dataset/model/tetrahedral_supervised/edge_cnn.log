@@ -1,0 +1,23 @@
+tet_edge_cnns 75267 parameters on mps
+epoch 1 lr 3.000e-05 train 0.0287345 val 0.0085402
+epoch 2 lr 1.650e-04 train 0.0048014 val 0.0039179
+epoch 3 lr 3.000e-04 train 0.0037269 val 0.0040743
+epoch 4 lr 2.975e-04 train 0.0032828 val 0.0031506
+epoch 5 lr 2.899e-04 train 0.0031168 val 0.0029978
+epoch 6 lr 2.776e-04 train 0.0028556 val 0.0027659
+epoch 7 lr 2.610e-04 train 0.0026988 val 0.0026362
+epoch 8 lr 2.406e-04 train 0.0025908 val 0.0024687
+epoch 9 lr 2.171e-04 train 0.0024753 val 0.0024023
+epoch 10 lr 1.914e-04 train 0.0024493 val 0.0024034
+epoch 11 lr 1.643e-04 train 0.0023183 val 0.0023011
+epoch 12 lr 1.367e-04 train 0.0023052 val 0.0023357
+epoch 13 lr 1.096e-04 train 0.0022273 val 0.0022953
+epoch 14 lr 8.386e-05 train 0.0021715 val 0.0021769
+epoch 15 lr 6.041e-05 train 0.0021254 val 0.0021813
+epoch 16 lr 4.002e-05 train 0.0020943 val 0.0021774
+epoch 17 lr 2.339e-05 train 0.0020724 val 0.0021546
+epoch 18 lr 1.110e-05 train 0.0020576 val 0.0021339
+epoch 19 lr 3.546e-06 train 0.0020485 val 0.0021292
+epoch 20 lr 1.000e-06 train 0.0020451 val 0.0021286
+Best epoch 20, validation Normalized MSE 0.0021286
+Saved loss plot to Mesh_smoothing/model/../Dataset/model/tetrahedral_supervised/Tet_Edge_cnns/loss.png

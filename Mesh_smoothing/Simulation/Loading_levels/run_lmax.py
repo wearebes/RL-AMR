@@ -14,8 +14,8 @@ import zipfile
 
 import matplotlib.pyplot as plt
 
-from ale_trial import DEFAULT_WEIGHTS, run_ale_trial
-from beam_motion import compute_beam_trajectory
+from Mesh_smoothing.Simulation.Loading_levels.ale_trial import DEFAULT_WEIGHTS, run_ale_trial
+from Mesh_smoothing.Simulation.Loading_levels.beam_motion import compute_beam_trajectory
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_RESULTS_DIR = HERE / "results"

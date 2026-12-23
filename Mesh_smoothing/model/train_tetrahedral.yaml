@@ -1,0 +1,18 @@
+model: tet_edge_cnns # tet_edge_cnns | tet_center_gnn
+data: ../Dataset/smoothing_data/tetrahedral.npz
+output: ../Dataset/model/tetrahedral_supervised
+
+training:
+  seed: 42
+  device: mps
+  validation_fraction: 0.2
+  test_fraction: 0.1
+  batch_size: 256
+  shuffle: true
+  num_workers: 0
+  loss: supervised
+  epochs: 20
+  warmup_epochs: 2
+  min_lr: 1.0e-6
+  adam:
+    lr: 3.0e-4

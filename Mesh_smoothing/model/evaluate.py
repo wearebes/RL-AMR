@@ -1,23 +1,12 @@
-"""Standalone 2D triangular mesh smoothing benchmark using Mesh_smoothing/Optimization/smoothing.py.
-
-Calls the unified C++ smoothing entry point (Mesquite & LibTorch) for both
-Gauss-Seidel and Jacobi schemes on large multi-thousand-node unstructured meshes,
-writing a two-sheet Excel workbook (eval_summary.xlsx) and comparison figures.
-"""
+"""Benchmark Gauss-Seidel and Jacobi smoothing on unstructured triangular meshes."""
 import argparse
-from hashlib import sha256
 from html import escape
 import math
 from pathlib import Path
-import platform
 from statistics import median
 import sys
 import zipfile
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.path import Path as PolygonPath
 import numpy as np
 from scipy.spatial import Delaunay
 import torch
@@ -27,13 +16,10 @@ if __name__ == "__main__" and not __package__:
 
 from Mesh_smoothing.Optimization import smoothing as cpp_smoothing
 
-DEFAULT_MODEL_ROOT = Path(__file__).resolve().parent / "../Dataset/model"
+MODEL_ROOT = Path(__file__).resolve().parents[1] / "Dataset" / "model"
+SWEEPS = 10
 SCHEMES = [("Gauss-Seidel", "gauss_seidel"), ("Jacobi", "jacobi")]
 
-
-# ---------------------------------------------------------------------------
-# Pure-stdlib multi-sheet .xlsx writer (reused from Loading_levels/run_lmax.py)
-# ---------------------------------------------------------------------------
 
 def _col_letter(col_idx: int) -> str:
     chars = []
@@ -153,331 +139,174 @@ def triangle_quality(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     return 2.0 * np.sqrt(3.0) * det / length2
 
 
-def discover_checkpoints(model_root: Path) -> list[tuple[str, Path]]:
-    top = [p for p in sorted(model_root.glob("*.pt")) if "quad" not in p.stem.lower()]
-    nested = sorted(model_root.glob("*/best.pt"))
-    return [(p.parent.name if p.stem == "best" else p.stem, p) for p in (*top, *nested)]
+def mesh_data(vertices, faces, *, perturb_seed=None):
+    flipped = triangle_quality(vertices, faces) < 0
+    faces[flipped] = faces[flipped][:, [0, 2, 1]]
 
-
-def sample_polygon(corners, spacing: float) -> np.ndarray:
-    corners = np.asarray(corners, dtype=float)
-    edges = []
-    for start, end in zip(corners, np.roll(corners, -1, axis=0)):
-        n = int(np.ceil(np.linalg.norm(end - start) / spacing))
-        edges.append(start + np.arange(n)[:, None] / n * (end - start))
-    return np.vstack(edges)
-
-
-def ellipse_boundary(center, axes, angle: float, spacing: float) -> np.ndarray:
-    n = int(np.ceil(2 * np.pi * max(axes) / spacing))
-    theta = np.linspace(0, 2 * np.pi, n, endpoint=False)
-    points = np.column_stack((np.cos(theta), np.sin(theta))) * axes
-    c, s = np.cos(angle), np.sin(angle)
-    return points @ np.array([[c, s], [-s, c]]) + center
-
-
-def build_test_mesh(outer, holes, n_interior: int, seed: int) -> dict:
-    loops = [outer, *holes]
-    paths = [PolygonPath(loop) for loop in loops]
-
-    def inside(points):
-        mask = paths[0].contains_points(points)
-        for path in paths[1:]:
-            mask &= ~path.contains_points(points)
-        return mask
-
-    rng = np.random.default_rng(seed)
-    lower, upper = outer.min(axis=0), outer.max(axis=0)
-    interior = np.empty((0, 2))
-    while len(interior) < n_interior:
-        candidates = rng.uniform(lower, upper, size=(2 * n_interior, 2))
-        interior = np.vstack((interior, candidates[inside(candidates)]))
-    interior = interior[:n_interior]
-
-    for _ in range(12):
-        V = np.vstack([*loops, interior])
-        F = Delaunay(V).simplices
-        edge_set = set(map(tuple, np.sort(F[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)))
-        missing = []
-        offset = 0
-        for loop in loops:
-            ids = np.arange(offset, offset + len(loop))
-            segments = [tuple(sorted((i, j))) for i, j in zip(ids, np.roll(ids, -1))]
-            missing.append(np.array([edge not in edge_set for edge in segments]))
-            offset += len(loop)
-        if not any(mask.any() for mask in missing):
-            break
-        loops = [
-            np.asarray([
-                pt
-                for start, end, split in zip(loop, np.roll(loop, -1, axis=0), mask)
-                for pt in ([start, (start + end) / 2] if split else [start])
-            ])
-            for loop, mask in zip(loops, missing)
-        ]
-
-    F = F[inside(V[F].mean(axis=1))].copy()
-    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
-    flipped = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]) < 0
-    F[flipped] = F[flipped][:, [0, 2, 1]]
-
-    edges = F[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    edges = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
     edges, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
-    fixed = np.zeros(len(V), dtype=np.uint8)
+    fixed = np.zeros(len(vertices), dtype=np.uint8)
     fixed[np.unique(edges[counts == 1])] = 1
-    return {
-        "V": np.ascontiguousarray(V, dtype=np.float64),
-        "F": np.ascontiguousarray(F, dtype=np.int64),
-        "fixed": fixed,
-        "n_free": int(np.count_nonzero(fixed == 0)),
-    }
+    if perturb_seed is not None:
+        # Keep the reference orientation and boundary when perturbing interior nodes.
+        free = fixed == 0
+        start, end = edges.T
+        lengths = np.linalg.norm(vertices[start] - vertices[end], axis=1)
+        endpoints = np.concatenate((start, end))
+        length_sum = np.bincount(endpoints, weights=np.tile(lengths, 2), minlength=len(vertices))
+        degree = np.bincount(endpoints, minlength=len(vertices))
+        spacing = length_sum[free] / degree[free]
+        noise = np.random.default_rng(perturb_seed).uniform(-0.30, 0.30, (len(spacing), 2))
+        vertices[free] += spacing[:, None] * noise
+    if not np.all(triangle_quality(vertices, faces) > 0):
+        raise ValueError("Evaluation input must have positive quality in every triangle")
+    return np.ascontiguousarray(vertices), np.ascontiguousarray(faces, dtype=np.int64), fixed
 
 
-def build_triangular_meshes(seed: int = 42) -> dict:
-    # Multi-thousand interior node benchmarks with boundary spacing matched to interior density.
-    square = sample_polygon([[0, 0], [1, 0], [1, 1], [0, 1]], 0.022)
+def add_test_domain(occ, name):
+    if name == "Unstructured Square":
+        occ.addRectangle(0, 0, 0, 1, 1)
+    else:
+        if name == "Circle with Star Hole":
+            outer = occ.addDisk(0, 0, 0, 1, 1)
+            theta = np.pi / 2 + np.arange(10) * np.pi / 5
+            radii = np.where(np.arange(10) % 2 == 0, 0.45, 0.22)
+            star = radii[:, None] * np.column_stack((np.cos(theta), np.sin(theta)))
+            corners = [occ.addPoint(x, y, 0) for x, y in star]
+            lines = [occ.addLine(corners[i - 1], corner) for i, corner in enumerate(corners)]
+            holes = [occ.addPlaneSurface([occ.addCurveLoop(lines)])]
+        else:
+            outer = occ.addRectangle(0, 0, 0, 2, 2)
+            circle = occ.addDisk(0.70, 0.70, 0, 0.48, 0.48)
+            ellipse = occ.addDisk(1.40, 1.40, 0, 0.62, 0.25)
+            occ.rotate([(2, ellipse)], 1.40, 1.40, 0, 0, 0, 1, -np.pi / 4)
+            holes = [circle, ellipse]
+        occ.cut([(2, outer)], [(2, hole) for hole in holes])
+    occ.synchronize()
 
-    theta = np.pi / 2 + np.arange(10) * np.pi / 5
-    radii = np.where(np.arange(10) % 2 == 0, 0.45, 0.22)
-    star = sample_polygon(radii[:, None] * np.column_stack((np.cos(theta), np.sin(theta))), 0.028)
-    circle = ellipse_boundary((0, 0), (1, 1), 0, 0.028)
 
-    plate = sample_polygon([[0, 0], [2, 0], [2, 2], [0, 2]], 0.028)
-    holes = [
-        ellipse_boundary((0.70, 0.70), (0.48, 0.48), 0, 0.028),
-        ellipse_boundary((1.40, 1.40), (0.62, 0.25), -np.pi / 4, 0.028),
-    ]
-    return {
-        "Unstructured Square": build_test_mesh(square, [], 3000, seed),
-        "Circle with Star Hole": build_test_mesh(circle, [star], 5000, seed + 1),
-        "Perforated Plate": build_test_mesh(plate, holes, 5000, seed + 2),
-    }
+def gmsh_connectivity(mesh, element_type, width):
+    tags, coords, _ = mesh.getNodes()
+    cells = mesh.getElementsByType(element_type)[1].reshape(-1, width)
+    used = np.unique(cells)
+    order = np.argsort(tags)
+    vertices = coords.reshape(-1, 3)[order[np.searchsorted(tags[order], used)], :2]
+    return vertices, np.searchsorted(used, cells)
 
 
-def evaluate_scheme(
-    meshes: dict,
-    checkpoints: list[tuple[str, Path]],
-    *,
-    scheme: str,
-    nn_devices: list[str],
-    nn_precision: str,
-    sweeps: int = 10,
-    prcg_inner: int = 10,
-    warmups: int = 1,
-    repeats: int = 5,
-    num_threads: int = 0,
-):
-    results = {}
-    method_specs = [
-        ("Smart Laplacian", "cpu", "fp64", dict(method="smart_laplacian", inner=1)),
-        ("PR-CG", "cpu", "fp64", dict(method="prcg", inner=prcg_inner)),
+def build_triangular_meshes():
+    import gmsh
+
+    corners = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=float)
+    steps = np.arange(46)[:, None] / 46
+    boundary = np.vstack([
+        start + steps * (end - start)
+        for start, end in zip(corners, np.roll(corners, -1, axis=0))
+    ])
+    interior = np.random.default_rng(42).uniform(0, 1, (3000, 2))
+    square = np.vstack((boundary, interior))
+    meshes = {"Unstructured Square": mesh_data(square, Delaunay(square).simplices)}
+
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("General.NumThreads", 1)
+        gmsh.option.setNumber("Mesh.Algorithm", 6)  # Frontal-Delaunay
+        gmsh.option.setNumber("Mesh.MeshSizeMin", 0.025)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 0.025)
+        for name, seed in (("Circle with Star Hole", 43), ("Perforated Plate", 44)):
+            gmsh.model.add(name)
+            add_test_domain(gmsh.model.occ, name)
+            mesh = gmsh.model.mesh
+            mesh.generate(2)
+            vertices, faces = gmsh_connectivity(mesh, 2, 3)
+            meshes[name] = mesh_data(vertices, faces, perturb_seed=seed)
+            gmsh.model.remove()
+    finally:
+        gmsh.finalize()
+    return meshes
+
+
+def quality_metrics(vertices, faces):
+    quality = triangle_quality(vertices, faces)
+    return round(float(quality.min()), 6), round(float(quality.mean()), 6), int(np.count_nonzero(quality <= 0))
+
+
+def evaluate(meshes, checkpoints, scheme, devices, repeats, *,
+             smooth=cpp_smoothing.smooth, metrics=quality_metrics):
+    methods = [
+        ("Smart Laplacian", "cpu", dict(method="smart_laplacian", inner=1)),
+        ("PR-CG", "cpu", dict(method="prcg")),
         *[
-            (label, device, nn_precision, dict(method="script", weights_path=path))
-            for label, path in checkpoints
-            for device in nn_devices
+            (path.parent.name if path.stem == "best" else path.stem, device,
+             dict(method="script", precision="fp32", weights_path=path))
+            for path in checkpoints
+            for device in devices
         ],
     ]
-    for case_name, mesh in meshes.items():
-        original, faces, fixed = mesh["V"], mesh["F"], mesh["fixed"]
-
-        def metrics(vertices):
-            q = triangle_quality(vertices, faces)
-            return dict(q_min=float(q.min()), q_mean=float(q.mean()), inverted=int(np.count_nonzero(q <= 0)))
-
-        case_results = {("Original", ""): dict(V=original, metrics=metrics(original))}
-        for label, device, precision, opts in method_specs:
+    rows = [[
+        "Case", "Free nodes", "Method", "Device", "q min", "q mean", "Inverted",
+        "Final commit rejected", "Median time (s)", f"s / free node ({SWEEPS} sweeps)", "Speedup vs PR-CG",
+    ]]
+    for name, (original, faces, fixed) in meshes.items():
+        n_free = int(np.count_nonzero(fixed == 0))
+        rows.append([name, n_free, "Original", None, *metrics(original, faces), None, None, None, None])
+        results = []
+        for label, device, options in methods:
             samples = []
-            for run in range(warmups + repeats):
+            for run in range(repeats + 1):
                 coords = original.copy()
-                _, stats = cpp_smoothing.smooth(
+                _, stats = smooth(
                     coords, faces, fixed,
-                    scheme=scheme,
-                    quality_threshold=1.0,
-                    outer=sweeps,
-                    num_threads=num_threads,
-                    device=device,
-                    precision=precision,
-                    **opts,
+                    scheme=scheme, quality_threshold=1.0, outer=SWEEPS, device=device, **options,
                 )
-                if run >= warmups:
-                    samples.append((stats.seconds, coords, stats.rejected))
+                if run:
+                    samples.append((stats.seconds, stats.rejected, coords))
+            seconds = median(t for t, _, _ in samples)
+            _, rejected, coords = min(samples, key=lambda sample: abs(sample[0] - seconds))
+            results.append((label, device, metrics(coords, faces), rejected, seconds))
 
-            times = [sample[0] for sample in samples]
-            seconds = median(times)
-            _, coords, rejected = min(samples, key=lambda sample: abs(sample[0] - seconds))
-            case_results[label, device] = dict(
-                V=coords, metrics=metrics(coords), precision=precision,
-                seconds=seconds, rejected=rejected, times=times,
-            )
-            print(
-                f"[{scheme}] {case_name} | {label} {device.upper()} | median {seconds:.4f} s "
-                f"({min(times):.4f}–{max(times):.4f} s) | rejected {rejected}",
-                flush=True,
-            )
-        results[case_name] = case_results
-    return results
-
-
-def summarize_results(meshes: dict, results: dict, sweeps: int) -> list[list]:
-    headers = [
-        "Case", "Free nodes", "Method", "Device", "Precision", "q min", "q mean", "Inverted", "Rejected",
-        "Median time (s)", "s / planned node update", "Speedup vs PR-CG", "Timed samples (s)",
-    ]
-    sheet_rows: list[list] = [headers]
-    for case_name, case_results in results.items():
-        n_free = meshes[case_name]["n_free"]
-        updates = sweeps * n_free
-        baseline = case_results["PR-CG", "cpu"]["seconds"]
-        for (method, device), res in case_results.items():
-            m = res["metrics"]
-            t = res.get("seconds")
-            sheet_rows.append([
-                case_name,
-                n_free,
-                method,
-                device.upper(),
-                res.get("precision", "").upper(),
-                round(m["q_min"], 6),
-                round(m["q_mean"], 6),
-                m["inverted"],
-                res.get("rejected"),
-                t,
-                t / updates if t else None,
-                baseline / t if t else None,
-                ", ".join(f"{sample:.9f}" for sample in res.get("times", [])),
-            ])
-    return sheet_rows
-
-
-def save_mesh_figure(meshes: dict, results: dict, save_path: Path, title: str):
-    cmap = plt.get_cmap("RdYlBu").copy()
-    cmap.set_under("#B218B2")
-    methods = list(next(iter(results.values())))
-    fig, axes = plt.subplots(
-        len(meshes), len(methods),
-        figsize=(3 * len(methods), 3 * len(meshes)),
-        constrained_layout=True, squeeze=False,
-    )
-    image = None
-    for row, (case_name, mesh) in enumerate(meshes.items()):
-        for col, (method, device) in enumerate(methods):
-            ax = axes[row, col]
-            if row == 0:
-                ax.set_title(f"{method}\n{device.upper()}" if device else method)
-            if col == 0:
-                ax.set_ylabel(f"{case_name}\n({mesh['n_free']} free)")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            result = results[case_name][method, device]
-            V, F = result["V"], mesh["F"]
-            q = triangle_quality(V, F)
-            image = ax.tripcolor(
-                V[:, 0], V[:, 1], F, facecolors=q, cmap=cmap,
-                vmin=0, vmax=1, edgecolors="none",
-            )
-            ax.set_aspect("equal")
-            caption = f"q min {result['metrics']['q_min']:.4f}"
-            if "seconds" in result:
-                caption += f"  ·  {result['seconds']:.3f} s"
-            ax.set_xlabel(caption)
-    fig.suptitle(title, fontsize=13)
-    fig.colorbar(image, ax=axes, ticks=np.linspace(0, 1, 6), extend="min", label="Mean-ratio quality q", shrink=0.75)
-    fig.savefig(save_path, dpi=150)
-    plt.close(fig)
-
-
-def default_jacobi_devices(precision: str) -> list[str]:
-    if torch.cuda.is_available():
-        return ["cpu", "cuda"]
-    if precision == "fp32" and torch.backends.mps.is_available():
-        return ["cpu", "mps"]
-    return ["cpu"]
+        baseline = next(
+            (seconds for label, _, _, rejected, seconds in results if label == "PR-CG" and not rejected), None,
+        )
+        for label, device, metrics, rejected, seconds in results:
+            speedup = baseline / seconds if baseline and seconds and not rejected else None
+            rows.append([name, n_free, label, device.upper(), *metrics, rejected, seconds, seconds / n_free, speedup])
+    return rows
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate 2D triangular mesh smoothing via unified C++ smoothing.py.")
-    parser.add_argument("--checkpoints", type=Path, nargs="*", default=None)
-    parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
-    parser.add_argument("--sweeps", type=int, default=10)
-    parser.add_argument("--prcg-inner", type=int, default=10)
-    parser.add_argument("--warmups", type=int, default=1)
+    parser = argparse.ArgumentParser(description="Evaluate triangular mesh smoothing and write eval_summary.xlsx.")
+    parser.add_argument("--checkpoints", type=Path, nargs="*")
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--precision", choices=("fp32", "fp64"), default="fp32")
-    parser.add_argument("--jacobi-device", choices=("auto", "cpu", "mps", "cuda"), nargs="+", default=["auto"])
-    parser.add_argument("--threads", type=int, default=0)
-    parser.add_argument("--output", type=Path, default=DEFAULT_MODEL_ROOT / "evaluation")
+    parser.add_argument("--output", type=Path, default=MODEL_ROOT / "evaluation" / "gmsh-perturbed")
     args = parser.parse_args()
-    if min(args.sweeps, args.prcg_inner, args.warmups, args.repeats) < 1 or args.threads < 0:
-        parser.error("sweeps, prcg-inner, warmups and repeats must be positive, and threads must be non-negative")
-    jacobi_devices = list(dict.fromkeys(args.jacobi_device))
-    if jacobi_devices == ["auto"]:
-        jacobi_devices = default_jacobi_devices(args.precision)
-    elif "auto" in jacobi_devices:
-        parser.error("auto must be the only Jacobi device when specified")
-    if "mps" in jacobi_devices and (args.precision != "fp32" or not torch.backends.mps.is_available()):
-        parser.error("MPS requires an available MPS device and FP32")
-    if "cuda" in jacobi_devices and not torch.cuda.is_available():
-        parser.error("CUDA requires an available CUDA device")
+    if args.repeats < 1:
+        parser.error("repeats must be positive")
 
-    checkpoints = (
-        [(p.parent.name if p.stem == "best" else p.stem, p) for p in args.checkpoints]
-        if args.checkpoints is not None
-        else discover_checkpoints(args.model_root)
-    )
-    print("Methods:", ["Original", "Smart Laplacian", "PR-CG", *(label for label, _ in checkpoints)])
-    print(f"NN precision: {args.precision} | Jacobi devices: {jacobi_devices}")
+    checkpoints = args.checkpoints
+    if checkpoints is None:
+        checkpoints = [p for p in sorted(MODEL_ROOT.glob("*.pt")) if "quad" not in p.stem.lower()]
+        checkpoints += sorted(MODEL_ROOT.glob("*/best.pt"))
 
-    if args.threads:
-        torch.set_num_threads(args.threads)
-    settings = [
-        [],
-        ["Benchmark settings", "Value"],
-        ["Mesh seed", args.seed],
-        ["Outer sweeps", args.sweeps],
-        ["PR-CG inner iteration cap per patch per sweep", args.prcg_inner],
-        ["Warmups per mesh, method and device", args.warmups],
-        ["Timed runs per mesh, method and device", args.repeats],
-        ["Torch intra-op / Mesquite Jacobi threads", f"{torch.get_num_threads()} / {args.threads or 'OpenMP default'}"],
-        ["Timing scope", "MeshOperations solver phase (includes NN ring extraction and device transfers)"],
-        ["Speedup baseline", "CPU FP64 Mesquite PR-CG for the same mesh and sweep scheme"],
-        ["Environment", f"{platform.platform()} / PyTorch {torch.__version__}"],
-        [],
-        ["Model", "Checkpoint", "SHA-256"],
-        *[[label, str(path.resolve()), sha256(path.read_bytes()).hexdigest()] for label, path in checkpoints],
-    ]
+    jacobi_devices = ["cpu"]
+    if torch.cuda.is_available():
+        jacobi_devices.append("cuda")
+    elif torch.backends.mps.is_available():
+        jacobi_devices.append("mps")
 
-    args.output.mkdir(parents=True, exist_ok=True)
-    meshes = build_triangular_meshes(args.seed)
-    workbook_sheets: list[tuple[str, list[list]]] = []
+    meshes = build_triangular_meshes()
+    sheets = []
+    torch_threads = torch.get_num_threads()
+    for name, scheme in SCHEMES:
+        sequential = scheme == "gauss_seidel"
+        devices = ["cpu"] if sequential else jacobi_devices
+        torch.set_num_threads(1 if sequential else torch_threads)
+        sheets.append((name, evaluate(meshes, checkpoints, scheme, devices, args.repeats)))
 
-    for sheet_name, scheme in SCHEMES:
-        nn_devices = ["cpu"] if scheme == "gauss_seidel" else jacobi_devices
-        results = evaluate_scheme(
-            meshes,
-            checkpoints,
-            scheme=scheme,
-            nn_devices=nn_devices,
-            nn_precision=args.precision,
-            sweeps=args.sweeps,
-            prcg_inner=args.prcg_inner,
-            warmups=args.warmups,
-            repeats=args.repeats,
-            num_threads=args.threads,
-        )
-        sheet_rows = summarize_results(meshes, results, args.sweeps)
-        workbook_sheets.append((sheet_name, sheet_rows + settings))
-        save_mesh_figure(
-            meshes,
-            results,
-            args.output / f"eval_{scheme}.png",
-            title=(f"{sheet_name} | {args.sweeps} sweeps | Median of {args.repeats} timed runs "
-                   f"after {args.warmups} warmup(s) | Neural models in {args.precision.upper()}"),
-        )
-
-    xlsx_path = args.output / "eval_summary.xlsx"
-    write_xlsx(xlsx_path, workbook_sheets)
-    print(f"\nSaved two-sheet workbook to {xlsx_path}")
+    path = args.output / "eval_summary.xlsx"
+    write_xlsx(path, sheets)
+    print(path)
 
 
 if __name__ == "__main__":

@@ -105,7 +105,7 @@ def prepare_script_model(device: str, precision: str, weights_path: str | Path):
     repo_root = str(_OPT_DIR.parents[1])
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
-    from Mesh_smoothing.model.models import DualMLP, MODELS
+    from Mesh_smoothing.model.models import DualMLP, EdgeCNNS, MODELS
 
     if precision == "fp32":
         torch.set_float32_matmul_precision("highest")
@@ -116,14 +116,7 @@ def prepare_script_model(device: str, precision: str, weights_path: str | Path):
     if isinstance(ckpt, dict) and "model" in ckpt and "config" in ckpt:
         model_name = ckpt["config"]["model"]
         state = {k.replace(".mlp.", "."): v for k, v in ckpt["model"].items()}
-        options = {}
-        if model_name == "edge_cnns":
-            options = dict(
-                channels=tuple(state[f"conv{i}.0.weight"].shape[0] for i in range(1, 5)),
-                fuse_width=state["fuse.0.weight"].shape[0],
-                head_widths=(state["head.0.weight"].shape[0], state["head.2.weight"].shape[0]),
-            )
-        model = MODELS[model_name](**options)
+        model = MODELS[model_name]()
     else:
         state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
         model = DualMLP(coordinate_width=state["geo_mlp.0.weight"].shape[1])
@@ -136,7 +129,11 @@ def prepare_script_model(device: str, precision: str, weights_path: str | Path):
     with NamedTemporaryFile(suffix=".ts.pt", delete=False) as tmp:
         script_path = Path(tmp.name)
     try:
-        torch.jit.script(model).save(str(script_path))
+        scripted = torch.jit.script(model)
+        if device in ("cpu", "mps") and isinstance(model, EdgeCNNS):
+            # Fold the fixed edge projection weights before inference.
+            scripted = torch.jit.freeze(scripted)
+        scripted.save(str(script_path))
         return torch_smoothing.ScriptModel(str(script_path), device, fp32, max_valence)
     finally:
         script_path.unlink(missing_ok=True)

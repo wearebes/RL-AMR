@@ -1,0 +1,12 @@
+{
+  "model": "tet_center_gnn",
+  "checkpoint_epoch": 19,
+  "validation_normalized_mse": 0.003959877791594611,
+  "holdout_count": 18000,
+  "holdout_normalized_mse": 0.003966187255562839,
+  "mean_patch_min_quality_initial": 0.22895702596406853,
+  "mean_patch_min_quality_CG_target": 0.3509640065433155,
+  "mean_patch_min_quality_prediction": 0.24550918536090563,
+  "prediction_inverted_patches": 1662,
+  "prediction_improved_patches": 10959
+}

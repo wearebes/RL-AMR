@@ -4,6 +4,7 @@
 #include "ElementQM.hpp"
 #include "ObjectiveFunctionTemplate.hpp"
 #include "SmartLaplacianSmoother.hpp"
+#include "quad_quality.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -28,8 +29,8 @@ namespace {
 constexpr double kTwoSqrt3 = 3.4641016151377544;
 constexpr int kJacobiStepAttempts = 10;
 
-inline bool touches_free(const int64_t* t, const uint8_t* is_free) {
-    return is_free[t[0]] || is_free[t[1]] || is_free[t[2]];
+inline bool touches_free(const int64_t* t, const uint8_t* is_free, int width = 3) {
+    return is_free[t[0]] || is_free[t[1]] || is_free[t[2]] || (width == 4 && is_free[t[3]]);
 }
 
 inline bool tri_quality_xy(const double* x, const int64_t* t, double& det, double& q) {
@@ -45,16 +46,72 @@ inline bool tri_quality_xy(const double* x, const int64_t* t, double& det, doubl
     return std::isfinite(det) && std::isfinite(denom) && std::isfinite(q);
 }
 
+inline bool element_quality_xy(const double* x, const int64_t* nodes, int width, double& det, double& q) {
+    if (width == 3) return tri_quality_xy(x, nodes, det, q);
+    const double* points[4] = {x + 3 * nodes[0], x + 3 * nodes[1], x + 3 * nodes[2], x + 3 * nodes[3]};
+    return quad_quality_xy(points, det, q);
+}
+
 // Regularized Mean Ratio metric & Soft-Min objective for PR-CG
 
 class RegularizedMeanRatio : public ElementQM {
-    double delta;
+    double delta, alpha;
+
+    bool quad_value(const MsqVertex* vertices, const size_t* index, double& quality,
+                    Vector3D* gradient, MsqError& err) const {
+        double corner_q[4];
+        Vector3D du[4], dv[4];
+        double minimum = std::numeric_limits<double>::infinity();
+        for (int i = 0; i < 4; ++i) {
+            const Vector3D u = vertices[index[(i + 1) % 4]] - vertices[index[i]];
+            const Vector3D v = vertices[index[(i + 3) % 4]] - vertices[index[i]];
+            const double norm2 = (u % u) + (v % v);
+            const double det = u[0] * v[1] - u[1] * v[0];
+            const double radius = std::hypot(det, 2.0 * delta);
+            if (!(norm2 > 0.0) || !std::isfinite(norm2) || !std::isfinite(radius)) {
+                MSQ_SETERR(err)("Undefined quadrilateral mean ratio", MsqError::INVALID_MESH);
+                return false;
+            }
+            const double h = det >= 0.0 ? 0.5 * (det + radius) : 2.0 * delta * delta / (radius - det);
+            const double q = 2.0 * h / norm2;
+            if (!std::isfinite(q)) {
+                MSQ_SETERR(err)("Nonfinite quadrilateral mean ratio", MsqError::INVALID_MESH);
+                return false;
+            }
+            corner_q[i] = q;
+            minimum = std::min(minimum, q);
+            if (gradient) {
+                du[i] = q * (Vector3D(v[1], -v[0], 0.0) / radius - 2.0 * u / norm2);
+                dv[i] = q * (Vector3D(-u[1], u[0], 0.0) / radius - 2.0 * v / norm2);
+                gradient[i] = Vector3D(0.0, 0.0, 0.0);
+            }
+        }
+        // The nested soft minimum is equivalent to a soft minimum over every corner of the patch.
+        double sum = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const double weight = std::exp(-alpha * (corner_q[i] - minimum));
+            sum += weight;
+            if (gradient) {
+                gradient[i] -= (du[i] + dv[i]) * weight;
+                gradient[(i + 1) % 4] += du[i] * weight;
+                gradient[(i + 3) % 4] += dv[i] * weight;
+            }
+        }
+        quality = minimum - std::log(sum) / alpha;
+        if (gradient) {
+            for (int i = 0; i < 4; ++i) gradient[i] /= sum;
+        }
+        return true;
+    }
 
     bool element_value(PatchData& patch, size_t handle, double& quality,
                        Vector3D* gradient, MsqError& err) {
         const MsqVertex* vertices = patch.get_vertex_array(err);
         if (err) return false;
-        const size_t* index = patch.element_by_index(handle).get_vertex_index_array();
+        const auto& element = patch.element_by_index(handle);
+        const size_t* index = element.get_vertex_index_array();
+        if (element.get_element_type() == QUADRILATERAL)
+            return quad_value(vertices, index, quality, gradient, err);
         const Vector3D u = vertices[index[1]] - vertices[index[0]];
         const Vector3D v = (2.0 * (vertices[index[2]] - vertices[index[0]]) - u) / std::sqrt(3.0);
         const double norm2 = (u % u) + (v % v);
@@ -83,7 +140,8 @@ class RegularizedMeanRatio : public ElementQM {
     }
 
 public:
-    explicit RegularizedMeanRatio(double regularization_delta) : delta(regularization_delta) {}
+    RegularizedMeanRatio(double regularization_delta, double softmin_alpha)
+        : delta(regularization_delta), alpha(softmin_alpha) {}
     std::string get_name() const override { return "Regularized Mean Ratio"; }
     int get_negate_flag() const override { return -1; }
 
@@ -94,12 +152,14 @@ public:
     bool evaluate_with_gradient(PatchData& patch, size_t handle, double& quality,
                                 std::vector<size_t>& indices, std::vector<Vector3D>& gradient,
                                 MsqError& err) override {
-        Vector3D derivatives[3];
+        Vector3D derivatives[4];
         if (!element_value(patch, handle, quality, derivatives, err)) return false;
-        const size_t* index = patch.element_by_index(handle).get_vertex_index_array();
+        const auto& element = patch.element_by_index(handle);
+        const size_t* index = element.get_vertex_index_array();
+        const size_t width = element.get_element_type() == QUADRILATERAL ? 4 : 3;
         indices.clear();
         gradient.clear();
-        for (size_t j = 0; j < 3; ++j) {
+        for (size_t j = 0; j < width; ++j) {
             if (index[j] < patch.num_free_vertices()) {
                 indices.push_back(index[j]);
                 gradient.push_back(derivatives[j]);
@@ -187,6 +247,9 @@ public:
 struct Solver {
     int method, inner_limit;
     double delta, alpha, plane_z;
+    int width;
+
+    EntityTopology topology() const { return width == 4 ? QUADRILATERAL : TRIANGLE; }
 
     void run(ArrayMesh& mesh, int sweeps) const {
         PlanarDomain plane(PlanarDomain::XY, plane_z);
@@ -210,7 +273,7 @@ struct Solver {
         };
 
         if (method == 0) {
-            RegularizedMeanRatio metric(delta);
+            RegularizedMeanRatio metric(delta, alpha);
             SoftMinObjective objective(&metric, alpha);
             ConjugateGradient prcg(&objective);
             prcg.use_element_on_vertex_patch();
@@ -229,8 +292,8 @@ struct Patch {
     std::vector<int> fixed;
     std::vector<double> xyz;
 
-    void add_ring_triangle(const int64_t* t) {
-        for (int j = 0; j < 3; ++j) {
+    void add_ring_element(const int64_t* t, int width) {
+        for (int j = 0; j < width; ++j) {
             auto pos = std::find(vertices.begin(), vertices.end(), t[j]);
             conn.push_back(pos - vertices.begin());
             if (pos == vertices.end()) {
@@ -246,17 +309,14 @@ struct Patch {
             std::copy_n(x + 3 * vertices[i], 3, xyz.data() + 3 * i);
     }
 
-    bool ring_stats(int& inv, double& q_min) const {
+    bool ring_stats(int width, int& inv, double& q_min) const {
         inv = 0;
         q_min = std::numeric_limits<double>::infinity();
-        for (size_t e = 0; e < conn.size(); e += 3) {
-            const int64_t t[3] = {
-                static_cast<int64_t>(conn[e]),
-                static_cast<int64_t>(conn[e + 1]),
-                static_cast<int64_t>(conn[e + 2]),
-            };
+        for (size_t e = 0; e < conn.size(); e += width) {
+            int64_t t[4];
+            for (int j = 0; j < width; ++j) t[j] = static_cast<int64_t>(conn[e + j]);
             double det = 0.0, q = 0.0;
-            if (!tri_quality_xy(xyz.data(), t, det, q)) return false;
+            if (!element_quality_xy(xyz.data(), t, width, det, q)) return false;
             if (det <= 0.0) ++inv;
             if (q < q_min) q_min = q;
         }
@@ -266,7 +326,7 @@ struct Patch {
     void solve(const Solver& solver, const double* x, int sweeps) {
         load(x);
         ArrayMesh mesh(3, vertices.size(), xyz.data(), fixed.data(),
-                       conn.size() / 3, TRIANGLE, conn.data());
+                       conn.size() / solver.width, solver.topology(), conn.data());
         solver.run(mesh, sweeps);
     }
 };
@@ -274,12 +334,13 @@ struct Patch {
 void gauss_seidel(const Solver& solver, int64_t nv, double* x, int64_t ne,
                   const int64_t* tri, const uint8_t* is_free, int sweeps) {
     Patch patch;
+    const int width = solver.width;
     std::vector<unsigned long> local(nv);
     for (int64_t e = 0; e < ne; ++e) {
-        const auto* t = tri + 3 * e;
-        if (!touches_free(t, is_free)) continue;
-        patch.conn.insert(patch.conn.end(), t, t + 3);
-        for (int k = 0; k < 3; ++k) local[t[k]] = 1;
+        const auto* t = tri + width * e;
+        if (!touches_free(t, is_free, width)) continue;
+        patch.conn.insert(patch.conn.end(), t, t + width);
+        for (int k = 0; k < width; ++k) local[t[k]] = 1;
     }
     if (patch.conn.empty()) return;
     for (int64_t v = 0; v < nv; ++v) {
@@ -306,14 +367,15 @@ void gauss_seidel(const Solver& solver, int64_t nv, double* x, int64_t ne,
 // Each thread solves a one-free-vertex patch against the same frozen coordinates.
 void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
             const int64_t* tri, const uint8_t* is_free, int sweeps, int threads) {
+    const int width = solver.width;
     std::vector<Patch> patches;
     std::vector<int64_t> slot(nv, -1);
     std::vector<const int64_t*> touched;
     for (int64_t e = 0; e < ne; ++e) {
-        const auto* t = tri + 3 * e;
-        if (!touches_free(t, is_free)) continue;
+        const auto* t = tri + width * e;
+        if (!touches_free(t, is_free, width)) continue;
         touched.push_back(t);
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < width; ++k) {
             const auto v = t[k];
             if (!is_free[v]) continue;
             if (slot[v] < 0) {
@@ -322,7 +384,7 @@ void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
                 patches.back().vertices.push_back(v);
                 patches.back().fixed.push_back(0);
             }
-            patches[slot[v]].add_ring_triangle(t);
+            patches[slot[v]].add_ring_element(t, width);
         }
     }
 
@@ -341,10 +403,10 @@ void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
             p.load(x);
             int before_inv = 0, after_inv = 0;
             double before_q = 0.0, after_q = 0.0;
-            const bool before_ok = p.ring_stats(before_inv, before_q);
+            const bool before_ok = p.ring_stats(width, before_inv, before_q);
             try {
                 ArrayMesh mesh(3, p.vertices.size(), p.xyz.data(), p.fixed.data(),
-                               p.conn.size() / 3, TRIANGLE, p.conn.data());
+                               p.conn.size() / width, solver.topology(), p.conn.data());
                 solver.run(mesh, 1);
             } catch (...) {
 #pragma omp critical
@@ -354,7 +416,7 @@ void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
                 continue;
             }
             if (!before_ok || !std::isfinite(p.xyz[0]) || !std::isfinite(p.xyz[1]) ||
-                !p.ring_stats(after_inv, after_q) || after_inv > before_inv || after_q < before_q) {
+                !p.ring_stats(width, after_inv, after_q) || after_inv > before_inv || after_q < before_q) {
                 std::copy_n(base[i].begin(), 2, p.xyz.begin());
             }
         }
@@ -376,13 +438,11 @@ void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
         bool valid_before = true;
         for (size_t e = 0; e < touched.size(); ++e) {
             const int64_t* t = touched[e];
-            if (!(moving_vertices[static_cast<size_t>(t[0])] ||
-                  moving_vertices[static_cast<size_t>(t[1])] ||
-                  moving_vertices[static_cast<size_t>(t[2])])) {
+            if (std::none_of(t, t + width, [&](int64_t v) { return moving_vertices[v] != 0; })) {
                 continue;
             }
             double det = 0.0, q = 0.0;
-            if (!tri_quality_xy(x, t, det, q)) {
+            if (!element_quality_xy(x, t, width, det, q)) {
                 valid_before = false;
                 break;
             }
@@ -405,7 +465,7 @@ void jacobi(const Solver& solver, int64_t nv, double* x, int64_t ne,
                 affected.begin(), affected.end(),
                 [&](const std::pair<const int64_t*, bool>& item) {
                     double det = 0.0, q = 0.0;
-                    return tri_quality_xy(x, item.first, det, q) &&
+                    return element_quality_xy(x, item.first, width, det, q) &&
                            (!item.second || det > 0.0) && q >= before_min;
                 });
             if (accepted) break;
@@ -497,7 +557,7 @@ int32_t mesh_check_commit(
     return !(after_min < before_min);
 }
 
-int mesh_smooth(
+static int smooth_elements(
     int64_t nv, double* x,
     int64_t ne, const int64_t* tri,
     const uint8_t* is_free,
@@ -508,7 +568,7 @@ int mesh_smooth(
     int32_t outer_limit,
     double delta,
     double alpha,
-    char* error, uint64_t error_size) {
+    char* error, uint64_t error_size, int width) {
     if (error && error_size > 0) error[0] = 0;
 
     auto fail = [&](int code, const char* msg) {
@@ -529,7 +589,7 @@ int mesh_smooth(
         return fail(3, "PR-CG requires inner_limit >= 1, delta > 0, alpha > 0");
     }
 
-    const Solver solver{method, inner_limit, delta, alpha, x[2]};
+    const Solver solver{method, inner_limit, delta, alpha, x[2], width};
     try {
         if (scheme == 0) {
             gauss_seidel(solver, nv, x, ne, tri, is_free, outer_limit);
@@ -546,6 +606,20 @@ int mesh_smooth(
     } catch (...) {
         return fail(4, "Unknown Mesquite exception");
     }
+}
+
+int mesh_smooth(int64_t nv, double* x, int64_t ne, const int64_t* elements, const uint8_t* is_free,
+                int32_t method, int32_t scheme, int32_t threads, int32_t inner, int32_t outer,
+                double delta, double alpha, char* error, uint64_t error_size) {
+    return smooth_elements(nv, x, ne, elements, is_free, method, scheme, threads, inner, outer,
+                           delta, alpha, error, error_size, 3);
+}
+
+int mesh_smooth_quads(int64_t nv, double* x, int64_t ne, const int64_t* elements, const uint8_t* is_free,
+                      int32_t method, int32_t scheme, int32_t threads, int32_t inner, int32_t outer,
+                      double delta, double alpha, char* error, uint64_t error_size) {
+    return smooth_elements(nv, x, ne, elements, is_free, method, scheme, threads, inner, outer,
+                           delta, alpha, error, error_size, 4);
 }
 
 }  // extern "C"

@@ -3,6 +3,8 @@
 #include <torch/script.h>
 #include <torch/torch.h>
 
+#include "quad_quality.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -116,6 +118,22 @@ inline bool accept_ring_move(double cur_x, double cur_y, double px, double py,
     return ring_stats(cur_x, cur_y, rx, ry, val, before_inv, before_q) &&
            ring_stats(px, py, rx, ry, val, after_inv, after_q) &&
            after_inv <= before_inv && after_q >= before_q;
+}
+
+inline bool quad_ring_stats(double cx, double cy, const std::vector<double>& rx,
+                            const std::vector<double>& ry, int64_t count, int& inv, double& q_min) {
+    inv = 0;
+    q_min = std::numeric_limits<double>::infinity();
+    for (int64_t k = 0; k < count; k += 2) {
+        const int64_t next = (k + 2) % count;
+        const double xy[4][2] = {{cx, cy}, {rx[k], ry[k]}, {rx[k + 1], ry[k + 1]}, {rx[next], ry[next]}};
+        const double* points[4] = {xy[0], xy[1], xy[2], xy[3]};
+        double det, q;
+        if (!quad_quality_xy(points, det, q)) return false;
+        if (det <= 0.0) ++inv;
+        q_min = std::min(q_min, q);
+    }
+    return true;
 }
 
 template <typename scalar_t>
@@ -344,6 +362,19 @@ std::pair<double, double> triangle_quality(const double* coords, int64_t stride,
     return {det, quality};
 }
 
+template <int width>
+std::pair<double, double> element_quality(const double* coords, int64_t stride, const int64_t* vertices) {
+    if constexpr (width == 3) {
+        return triangle_quality(coords, stride, vertices);
+    } else {
+        const double* points[4] = {coords + stride * vertices[0], coords + stride * vertices[1],
+                                   coords + stride * vertices[2], coords + stride * vertices[3]};
+        double det, quality;
+        if (!quad_quality_xy(points, det, quality)) return {det, std::numeric_limits<double>::quiet_NaN()};
+        return {det, quality};
+    }
+}
+
 template <typename scalar_t>
 void script_gauss_seidel_loop(ScriptModel& model,
                               double* c_ptr, int64_t stride,
@@ -422,14 +453,14 @@ void run_script_gauss_seidel_cpu(ScriptModel& model, torch::Tensor coords,
     });
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int width>
 void script_jacobi_loop(ScriptModel& model,
                         double* c_ptr, int64_t stride, int64_t nv,
                         const int64_t* centers_ptr,
                         const int64_t* offsets_ptr,
                         const int64_t* indices_ptr,
-                        const int64_t* triangles_ptr,
-                        int64_t m, int64_t triangle_count,
+                        const int64_t* elements_ptr,
+                        int64_t m, int64_t element_count,
                         int64_t outer) {
     struct ValenceGroup {
         int64_t val = 0;
@@ -440,9 +471,11 @@ void script_jacobi_loop(ScriptModel& model,
 
     std::unordered_map<int64_t, size_t> group_map;
     std::vector<ValenceGroup> groups;
+    constexpr int ring_step = width == 4 ? 2 : 1;
     for (int64_t idx = 0; idx < m; ++idx) {
-        const int64_t val = offsets_ptr[idx + 1] - offsets_ptr[idx];
-        if (val < 3 || (model.max_valence > 0 && val > model.max_valence)) continue;
+        const int64_t ring_size = offsets_ptr[idx + 1] - offsets_ptr[idx];
+        const int64_t val = ring_size / ring_step;
+        if (ring_size % ring_step != 0 || val < 3 || (model.max_valence > 0 && val > model.max_valence)) continue;
         auto [it, inserted] = group_map.emplace(val, groups.size());
         if (inserted) {
             groups.push_back(ValenceGroup{val, {}, {}, {}});
@@ -485,7 +518,7 @@ void script_jacobi_loop(ScriptModel& model,
                 const int64_t start = offsets_ptr[idx];
                 scalar_t* row = dst + b * grp.val * 2;
                 for (int64_t k = 0; k < grp.val; ++k) {
-                    const int64_t nb = indices_ptr[start + k];
+                    const int64_t nb = indices_ptr[start + ring_step * k];
                     row[2 * k]     = static_cast<scalar_t>(c_ptr[stride * nb] - cur_x);
                     row[2 * k + 1] = static_cast<scalar_t>(c_ptr[stride * nb + 1] - cur_y);
                 }
@@ -494,8 +527,9 @@ void script_jacobi_loop(ScriptModel& model,
             auto ring_in = model.device.is_cpu() ? grp.ring_buf : grp.ring_buf.to(model.device);
             auto out_t = model.forward_batched(ring_in, grp.adj).to(torch::kCPU).contiguous();
             const scalar_t* op = out_t.template data_ptr<scalar_t>();
-            rx.resize(static_cast<size_t>(grp.val));
-            ry.resize(static_cast<size_t>(grp.val));
+            const int64_t ring_size = ring_step * grp.val;
+            rx.resize(static_cast<size_t>(ring_size));
+            ry.resize(static_cast<size_t>(ring_size));
 
             for (int64_t b = 0; b < batch; ++b) {
                 const int64_t idx = grp.local_idx[static_cast<size_t>(b)];
@@ -504,13 +538,25 @@ void script_jacobi_loop(ScriptModel& model,
                 const double px = cur_x + static_cast<double>(op[2 * b]);
                 const double py = cur_y + static_cast<double>(op[2 * b + 1]);
                 const int64_t start = offsets_ptr[idx];
-                for (int64_t k = 0; k < grp.val; ++k) {
+                // The model sees edge neighbors; the quad quality check also needs opposite corners.
+                for (int64_t k = 0; k < ring_size; ++k) {
                     const int64_t nb = indices_ptr[start + k];
                     rx[static_cast<size_t>(k)] = c_ptr[stride * nb];
                     ry[static_cast<size_t>(k)] = c_ptr[stride * nb + 1];
                 }
 
-                if (accept_ring_move(cur_x, cur_y, px, py, rx, ry, grp.val)) {
+                bool accepted;
+                if constexpr (width == 4) {
+                    int before_inv, after_inv;
+                    double before_q, after_q;
+                    accepted = std::isfinite(px) && std::isfinite(py) &&
+                               quad_ring_stats(cur_x, cur_y, rx, ry, ring_size, before_inv, before_q) &&
+                               quad_ring_stats(px, py, rx, ry, ring_size, after_inv, after_q) &&
+                               after_inv <= before_inv && after_q >= before_q;
+                } else {
+                    accepted = accept_ring_move(cur_x, cur_y, px, py, rx, ry, grp.val);
+                }
+                if (accepted) {
                     const double dx = px - cur_x;
                     const double dy = py - cur_y;
                     if (dx != 0.0 || dy != 0.0) {
@@ -524,15 +570,15 @@ void script_jacobi_loop(ScriptModel& model,
         }
         if (moving_indices.empty()) break;
 
-        // Freeze the triangle set and its minimum quality before trying any step.
+        // Freeze the affected elements and their minimum quality before trying any step.
         affected.clear();
         double before_min = std::numeric_limits<double>::infinity();
-        for (int64_t t = 0; t < triangle_count; ++t) {
-            const auto* vertices = triangles_ptr + 3 * t;
-            if (!(moving_vertices[vertices[0]] || moving_vertices[vertices[1]] || moving_vertices[vertices[2]])) {
+        for (int64_t t = 0; t < element_count; ++t) {
+            const auto* vertices = elements_ptr + width * t;
+            if (std::none_of(vertices, vertices + width, [&](int64_t v) { return moving_vertices[v] != 0; })) {
                 continue;
             }
-            const auto [det, quality] = triangle_quality(c_ptr, stride, vertices);
+            const auto [det, quality] = element_quality<width>(c_ptr, stride, vertices);
             if (!std::isfinite(quality)) {
                 before_min = quality;
                 break;
@@ -550,9 +596,9 @@ void script_jacobi_loop(ScriptModel& model,
                 c_ptr[stride * v]     = base_x[static_cast<size_t>(idx)] + step * delta_x[static_cast<size_t>(idx)];
                 c_ptr[stride * v + 1] = base_y[static_cast<size_t>(idx)] + step * delta_y[static_cast<size_t>(idx)];
             }
-            if (std::all_of(affected.begin(), affected.end(), [&](const auto& triangle) {
-                    const auto [vertices, was_positive] = triangle;
-                    const auto [det, quality] = triangle_quality(c_ptr, stride, vertices);
+            if (std::all_of(affected.begin(), affected.end(), [&](const auto& element) {
+                    const auto [vertices, was_positive] = element;
+                    const auto [det, quality] = element_quality<width>(c_ptr, stride, vertices);
                     return std::isfinite(quality) && (!was_positive || det > 0.0) && quality >= before_min;
                 })) {
                 committed = true;
@@ -575,17 +621,20 @@ void run_script_jacobi(ScriptModel& model, torch::Tensor coords,
                        torch::Tensor centers_cpu,
                        torch::Tensor offsets_cpu,
                        torch::Tensor indices_cpu,
-                       torch::Tensor triangles_cpu,
+                       torch::Tensor elements_cpu,
                        int64_t outer) {
     torch::NoGradGuard no_grad;
+    const auto width = elements_cpu.size(1);
+    TORCH_CHECK(width == 3 || width == 4, "Expected triangular or quadrilateral elements");
     AT_DISPATCH_FLOATING_TYPES(model.dtype, "script_jacobi", [&] {
-        script_jacobi_loop<scalar_t>(
+        const auto run = width == 4 ? script_jacobi_loop<scalar_t, 4> : script_jacobi_loop<scalar_t, 3>;
+        run(
             model, coords.data_ptr<double>(), coords.size(1), coords.size(0),
             centers_cpu.data_ptr<int64_t>(),
             offsets_cpu.data_ptr<int64_t>(),
             indices_cpu.data_ptr<int64_t>(),
-            triangles_cpu.data_ptr<int64_t>(),
-            centers_cpu.size(0), triangles_cpu.size(0),
+            elements_cpu.data_ptr<int64_t>(),
+            centers_cpu.size(0), elements_cpu.size(0),
             outer);
     });
 }
