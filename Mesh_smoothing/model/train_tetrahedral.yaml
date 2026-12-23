@@ -4,15 +4,18 @@ output: ../Dataset/model/tetrahedral_supervised
 
 training:
   seed: 42
-  device: mps
+  device: auto # auto | cpu | mps | cuda
   validation_fraction: 0.2
   test_fraction: 0.1
-  batch_size: 256
+  batch_size: 128 # grouped by valence
   shuffle: true
-  num_workers: 0
-  loss: supervised
-  epochs: 20
-  warmup_epochs: 2
-  min_lr: 1.0e-6
+  num_workers: 4
+
+  loss: unsupervised # supervised | unsupervised
+  quality_alpha: 50.0
+
+  epochs: 300
+  warmup_epochs: 10
+  min_lr: 1.0e-6 # cosine floor
   adam:
-    lr: 3.0e-4
+    lr: 3.0e-4 # peak after warmup

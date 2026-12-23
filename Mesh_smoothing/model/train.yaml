@@ -1,6 +1,6 @@
 # Local 2D triangular 1-ring training.
-model: center_gnn # dual_mlp | cnns | edge_cnns | center_gnn
-data: ../Dataset/smoothing_data/triangular.npz
+model: tet_edge_cnns # dual_mlp | cnns | edge_cnns | center_gnn
+data: ../Dataset/smoothing_data/tetrahedral.npz
 output: ../Dataset/model
 
 training:
@@ -12,7 +12,7 @@ training:
   shuffle: true
   num_workers: 4
 
-  loss: unsupervised # supervised | unsupervised
+  loss: supervised # supervised | unsupervised
   quality_alpha: 50.0
 
   epochs: 300
